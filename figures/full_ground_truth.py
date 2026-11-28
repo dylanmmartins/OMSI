@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-figures/figure4.py
+figures/full_ground_truth.py
 
 Full ground-truth benchmark comparing OMSI, CaImAn, OASIS, and CASCADE across real two-photon datasets.
 
@@ -31,7 +31,7 @@ import OMSI.helpers as helpers
 from run_pnev_MCMC import run_matlab_pnevMCMC
 from oasis.functions import deconvolve as oasis_deconv, estimate_parameters as oasis_estimate
 from OMSI._win_perf import no_power_throttling
-from stats_helpers import signed_rank, print_test_header, print_test_row
+from stats_helpers import signed_rank, print_test_header, print_test_row, print_test_footer
 
 _DEFAULT_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'fig4')
 
@@ -1106,7 +1106,7 @@ def print_stats(data_dir):
                 if _get_sensor(r['dataset']) == sensor}
 
     print('\n' + '=' * 72)
-    print('FIGURE 4 STATISTICS')
+    print('FULL GROUND TRUTH STATISTICS')
     print('=' * 72)
     _print_omsi_snr_exclusions(data_dir)
     print('\n{:<10} {:<10} {:>18} {:>18} {:>6}'.format(
@@ -1138,16 +1138,13 @@ def print_stats(data_dir):
                 print_test_row('{} violin, {}'.format(metric, sensor), 'OMSI',
                                _METHODS[other]['label'],
                                signed_rank([ref[c] for c in common], [cur[c] for c in common]))
-    print('  p-values are uncorrected for multiple comparisons.')
+    print_test_footer()
 
 
 def main():
 
-    parser = argparse.ArgumentParser(
-        description='Figure 4 -- Full CASCADE ground-truth benchmark'
-    )
-    parser.add_argument('--mode', required=True, choices=['test', 'plot', 'print'],
-                        help='test: run inference; plot: make figure; print: print stats')
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--mode', required=True, choices=['test', 'plot', 'print'])
     parser.add_argument('--data-dir', default=_DEFAULT_DATA_DIR,
                         help='Directory for output data/figures')
     parser.add_argument('--ground-truth-dir', default='C:/Users/dmartins/Documents/Github/Cascade/Ground_truth',

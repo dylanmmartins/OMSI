@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-figures/figure2.py
+figures/benchmarks.py
 
 Scaling and sensitivity benchmarks for OMSI.
 
@@ -25,14 +25,12 @@ import OMSI.helpers as helpers
 from run_pnev_MCMC import run_matlab_pnevMCMC
 from simulation_helpers import generate_synthetic_data
 from OMSI._win_perf import no_power_throttling
-from stats_helpers import signed_rank, rank_sum, print_test_header, print_test_row
+from stats_helpers import (signed_rank, rank_sum, print_test_header, print_test_row,
+                           print_test_footer)
 
 _MATLAB_PRECOMPUTED_DIR    = '/home/dylan/Fast2/spike_deconv/sweeping_benchmarks/all_other_methods'
 _CASCADE_DURATION_ALT_DIR  = '/home/dylan/Fast2/spike_deconv/sweeping_benchmarks/cascade'
 _CAIMAN_JUNE_SUBDIR = ('june_results', 'only_use_caiman_from_here')
-
-_CAIMAN_EST_DURATION = 7200.0
-_CAIMAN_EST_TIME     = 100 * 6368.0 / 3
 
 _DEFAULT_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'fig2')
 
@@ -48,9 +46,15 @@ np.random.seed(3)
 BETA = 0.5
 USE_STRICT_ACCURACY = False
 
+CAIMAN_FIX_MODEL   = 'CaImAn fixed'
+CAIMAN_FIX_LABEL   = 'CaImAn MCMC (corrected)'
+CAIMAN_FIX_KW      = {'fix_rise_bug': True, 'init_thr': 0.70}
+CAIMAN_FIX_WORKERS = 8
+
 COLORS = {
     'OMSI':        '#4C72B0',
     'CaImAn MCMC':  '#DD8452',
+    CAIMAN_FIX_MODEL: '#A23E37',
     'OASIS':        '#55A868',
     'CASCADE_GPU':  '#8172B3',
     'CASCADE_CPU':  '#B39DDB',
@@ -122,7 +126,6 @@ def _mad(x, axis=None):
     x = np.asarray(x, dtype=float)
     return np.nanmedian(np.abs(x - np.nanmedian(x, axis=axis, keepdims=True)), axis=axis)
 
-
 def _row(exp, model, tau_, fs_, time_, m, sweeps=0, n_cells=None, duration=None,
          mean_kurtosis=None, **extra):
     d = {
@@ -138,6 +141,8 @@ def _row(exp, model, tau_, fs_, time_, m, sweeps=0, n_cells=None, duration=None,
         d['Mean_Kurtosis'] = mean_kurtosis
     per_cell = getattr(m, 'per_cell', None)
     if per_cell:
+        # JSON string keeps the columnar record table (float or string
+        # columns only) intact. Read back with _per_cell_metrics.
         d['PerCell'] = json.dumps(
             {k: [round(float(x), 6) for x in np.asarray(v, dtype=float).ravel()]
              for k, v in per_cell.items()})
@@ -152,12 +157,15 @@ def _save_records(records, path, experiment=None):
 
     new_tbl = _records_to_tbl(records)
 
+    # The firing-rate table names its model column 'model'.
+    key = 'Model' if 'Model' in new_tbl else 'model'
+
     if os.path.exists(path):
         try:
             existing = _load_records(path)
-            if existing and 'Model' in existing and 'Model' in new_tbl:
-                new_models = set(str(m) for m in new_tbl['Model'])
-                mask = np.array([str(m) not in new_models for m in existing['Model']], dtype=bool)
+            if existing and key in existing and key in new_tbl:
+                new_models = set(str(m) for m in new_tbl[key])
+                mask = np.array([str(m) not in new_models for m in existing[key]], dtype=bool)
                 if experiment is not None:
                     mask |= existing['Experiment'] != experiment
                 if mask.sum() > 0:
@@ -178,6 +186,7 @@ def _save_records(records, path, experiment=None):
 def _load_records(path):
     d = np.load(path, allow_pickle=True)
     tbl = {k: d[k] for k in d.files}
+    # Results saved before the rename label OMSI as 'fMCSI'.
     for col in ('Model', 'model'):
         if col in tbl:
             tbl[col] = np.array(['OMSI' if str(m) == 'fMCSI' else m for m in tbl[col]],
@@ -313,25 +322,65 @@ def _check_matlab_ok(sweeps):
         raise RuntimeError('MATLAB returned no result (see its output above)')
 
 
-def _run_caiman_checkpointed(data_dir, experiment, x, rep, run_fn):
+def _run_caiman_checkpointed(data_dir, experiment, x, rep, run_fn, tag='',
+                             label='CaImAn MCMC'):
     ckpt_dir = os.path.join(data_dir, 'caiman_runs')
     os.makedirs(ckpt_dir, exist_ok=True)
-    path = os.path.join(ckpt_dir, '{}_{:g}_rep{}.npz'.format(experiment, float(x), rep))
+    path = os.path.join(ckpt_dir, '{}_{:g}_rep{}{}.npz'.format(experiment, float(x), rep, tag))
     if os.path.exists(path):
         d = np.load(path, allow_pickle=True)
         record = json.loads(str(d['record']))
         arrays = {k: d[k] for k in d.files if k != 'record'}
-        print('    CaImAn MCMC: {:.1f}s (loaded checkpoint {})'.format(record['Time'], path))
+        print('    {}: {:.1f}s (loaded checkpoint {})'.format(label, record['Time'], path))
         return record, arrays
     record, arrays = run_fn()
+    # Write to a temporary name first so a crash mid-write cannot leave a
+    # truncated file that would later be loaded as a finished run.
     tmp = path[:-len('.npz')] + '.tmp.npz'
     np.savez(tmp, record=json.dumps(record, default=float), **arrays)
     os.replace(tmp, path)
-    print('    CaImAn MCMC: {:.1f}s (saved {})'.format(record['Time'], path))
+    print('    {}: {:.1f}s (saved {})'.format(label, record['Time'], path))
     return record, arrays
 
 
-def _run_caiman_accuracy(data_dir, experiment, x, pop, dff, fs, tau):
+def _run_caiman_fix(dff, fs, tau, n_sweeps, workers):
+    t0 = time.time()
+    spikes, _, _, sweeps, timing = run_matlab_pnevMCMC(
+        dff, fs=fs, tau=tau, n_sweeps=n_sweeps, n_workers=workers, return_timing=True,
+        **CAIMAN_FIX_KW)
+    elapsed = time.time() - t0
+    _check_matlab_ok(sweeps)
+    return spikes, sweeps, elapsed, timing
+
+
+def _fix_extra(timing):
+    return {'Workers': timing['n_workers'], 'Loop_Time': timing['loop_time']}
+
+
+def _save_traces(path, npz_save):
+    if os.path.exists(path):
+        try:
+            old = np.load(path, allow_pickle=True)
+            merged = {k: old[k] for k in old.files}
+            merged.update(npz_save)
+            npz_save = merged
+        except Exception as exc:
+            print('  Could not merge with {} ({}); overwriting.'.format(path, exc))
+    np.savez(path, **npz_save)
+
+
+def _run_caiman_accuracy(data_dir, experiment, x, pop, dff, fs, tau, fixed=False,
+                         workers=CAIMAN_FIX_WORKERS):
+    if fixed:
+        def _run_fix():
+            spikes, sweeps, elapsed, timing = _run_caiman_fix(dff, fs, tau, 'auto', workers)
+            return ({'Experiment': experiment, 'Model': CAIMAN_FIX_MODEL, 'Time': elapsed,
+                     'Population': pop, **_fix_extra(timing)},
+                    {'spikes': np.array(spikes, dtype=object), 'sweeps': np.asarray(sweeps)})
+        record, arrays = _run_caiman_checkpointed(data_dir, experiment, x, pop, _run_fix,
+                                                  tag='_fix', label=CAIMAN_FIX_MODEL)
+        return list(arrays['spikes']), float(record['Time']), arrays['sweeps']
+
     def _run():
         t0 = time.time()
         spikes, _, _, sweeps = run_matlab_pnevMCMC(dff, fs=fs, tau=tau, n_sweeps='auto')
@@ -345,7 +394,8 @@ def _run_caiman_accuracy(data_dir, experiment, x, pop, dff, fs, tau):
 
 
 def benchmark_sweeps(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
-                     run_cascade=True, matlab_records=None, repeats=1, matlab_repeats=1):
+                     run_cascade=True, matlab_records=None, repeats=1, matlab_repeats=1,
+                     run_matlab_fix=False, matlab_workers=CAIMAN_FIX_WORKERS):
     n_cells     = 50
     duration    = 600
     fs          = 30.0
@@ -436,6 +486,24 @@ def benchmark_sweeps(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
                 except Exception as exc:
                     print('    CaImAn MCMC failed: {}'.format(exc))
 
+            if run_matlab_fix and rep < matlab_repeats:
+                def _run_fix():
+                    fix_spikes, sweeps, elapsed, timing = _run_caiman_fix(
+                        dff, fs, tau, s, matlab_workers)
+                    sps = (s * n_cells * n_frames) / elapsed
+                    record = _row('Sweeps', CAIMAN_FIX_MODEL, tau, fs, elapsed,
+                                  _metrics(true_spikes, fix_spikes, true_events, fs),
+                                  sweeps=s, n_cells=n_cells, duration=duration,
+                                  Samples_per_sec=sps, Repeat=rep, **_fix_extra(timing))
+                    return record, {'spikes': np.array(fix_spikes, dtype=object)}
+                try:
+                    record, arrays = _run_caiman_checkpointed(
+                        data_dir, 'Sweeps', s, rep, _run_fix, tag='_fix', label=CAIMAN_FIX_MODEL)
+                    results.append(record)
+                    npz_spikes['trad_mcmc_fix'] = list(arrays['spikes'])
+                except Exception as exc:
+                    print('    {} failed: {}'.format(CAIMAN_FIX_MODEL, exc))
+
             _save_records(results, partial_path)
 
         if rep == 0:
@@ -444,7 +512,7 @@ def benchmark_sweeps(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
                 npz_save[f'spikes_{k}'] = np.array(v, dtype=object)
             for k, v in npz_calcium.items():
                 npz_save[f'calcium_{k}'] = v
-            np.savez(os.path.join(data_dir, 'benchmark_sweeps_traces.npz'), **npz_save)
+            _save_traces(os.path.join(data_dir, 'benchmark_sweeps_traces.npz'), npz_save)
 
     if run_matlab and matlab_records is not None:
         print('\nInjecting {} precomputed CaImAn MCMC (sweeps) records...'.format(len(matlab_records)))
@@ -454,7 +522,8 @@ def benchmark_sweeps(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
 
 
 def benchmark_scalability(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
-                           run_cascade=True, matlab_records=None, repeats=1, matlab_repeats=1):
+                           run_cascade=True, matlab_records=None, repeats=1, matlab_repeats=1,
+                           run_matlab_fix=False, matlab_workers=CAIMAN_FIX_WORKERS):
     fs  = 30.0
     tau = 1.2
     cell_counts    = [50, 200, 500, 1000, 2000, 3000]
@@ -508,6 +577,22 @@ def benchmark_scalability(data_dir, run_oasis=True, run_matlab=True, run_mine=Tr
             except Exception as exc:
                 print('    CaImAn MCMC failed: {}'.format(exc))
 
+        if run_matlab_fix and rep < matlab_repeats and (rep == 0 or x <= matlab_cap):
+            def _run_fix():
+                fix_spikes, sweeps, elapsed, timing = _run_caiman_fix(
+                    dff, fs, tau, 'auto', matlab_workers)
+                sps = (np.mean(sweeps) * n_cells * n_frames) / elapsed
+                record = {**base, 'Model': CAIMAN_FIX_MODEL, 'Time': elapsed,
+                          'Samples_per_sec': sps, **_fix_extra(timing)}
+                return record, {'spikes': np.array(fix_spikes, dtype=object),
+                                'sweeps': np.asarray(sweeps)}
+            try:
+                record, _ = _run_caiman_checkpointed(data_dir, experiment, x, rep, _run_fix,
+                                                     tag='_fix', label=CAIMAN_FIX_MODEL)
+                results.append(record)
+            except Exception as exc:
+                print('    {} failed: {}'.format(CAIMAN_FIX_MODEL, exc))
+
         if run_oasis:
             try:
                 t0 = time.time()
@@ -557,7 +642,7 @@ def benchmark_scalability(data_dir, run_oasis=True, run_matlab=True, run_mine=Tr
 
 def benchmark_params(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
                      run_cascade=True, matlab_records=None, experiments=('tau', 'fs'),
-                     populations=1):
+                     populations=1, run_matlab_fix=False, matlab_workers=CAIMAN_FIX_WORKERS):
     n_cells  = 50
     duration = 300
     tau_values = [0.2, 0.5, 0.8, 1.2, 2.0]
@@ -612,6 +697,19 @@ def benchmark_params(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
                     except Exception as exc:
                         print('    CaImAn MCMC failed: {}'.format(exc))
 
+                if run_matlab_fix:
+                    try:
+                        fix_spikes, t_fix, sweeps = _run_caiman_accuracy(
+                            data_dir, experiment, x, pop, dff, fs, tau, fixed=True,
+                            workers=matlab_workers)
+                        results.append(_row(experiment, CAIMAN_FIX_MODEL, tau, fs, t_fix,
+                                            _metrics(true_spikes, fix_spikes, true_events, fs),
+                                            sweeps=np.median(sweeps), **extra))
+                        print('    {}: F1={:.3f} ± {:.3f}'.format(
+                            CAIMAN_FIX_MODEL, results[-1]['F1'], results[-1]['F1_mad']))
+                    except Exception as exc:
+                        print('    {} failed: {}'.format(CAIMAN_FIX_MODEL, exc))
+
                 if run_oasis:
                     t0 = time.time()
                     oas_spk, _ = _oasis_spikes(dff, fs, n_cells)
@@ -643,7 +741,8 @@ def benchmark_params(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
 
 def benchmark_noise_sensitivity(data_dir, run_oasis=True, run_matlab=True, run_mine=True,
                                   run_cascade=True, matlab_records=None, cells_only=False,
-                                  populations=1):
+                                  populations=1, run_matlab_fix=False,
+                                  matlab_workers=CAIMAN_FIX_WORKERS):
     n_cells    = 50
     duration   = 300
     fs         = 30.0
@@ -722,6 +821,19 @@ def benchmark_noise_sensitivity(data_dir, run_oasis=True, run_matlab=True, run_m
                     except Exception as exc:
                         print('    CaImAn MCMC failed: {}'.format(exc))
 
+                if run_matlab_fix:
+                    try:
+                        fix_spikes, t_fix, _ = _run_caiman_accuracy(
+                            data_dir, 'Noise_Sensitivity', snr_val, pop, dff, fs, tau,
+                            fixed=True, workers=matlab_workers)
+                        results.append({**base, 'Model': CAIMAN_FIX_MODEL, 'Time': t_fix,
+                                        **km(fix_spikes)})
+                        _append_cell_rows(CAIMAN_FIX_MODEL, snr_val, fix_spikes)
+                        print('    {}: F1={:.3f} ± {:.3f}'.format(
+                            CAIMAN_FIX_MODEL, results[-1]['F1'], results[-1]['F1_mad']))
+                    except Exception as exc:
+                        print('    {} failed: {}'.format(CAIMAN_FIX_MODEL, exc))
+
                 if run_oasis:
                     t0 = time.time()
                     oas_spk, _ = _oasis_spikes(dff, fs, n_cells)
@@ -759,16 +871,30 @@ def benchmark_noise_sensitivity(data_dir, run_oasis=True, run_matlab=True, run_m
 
 
 def benchmark_firing_rate_sensitivity(data_dir, run_oasis=True, run_matlab=True,
-                                      run_mine=True, run_cascade=True, matlab_records=None):
+                                      run_mine=True, run_cascade=True, matlab_records=None,
+                                      run_matlab_fix=False, matlab_workers=CAIMAN_FIX_WORKERS):
     n_cells  = 250
     duration = 300
     fs       = 30.0
     tau      = 1.2
 
-    print('Generating synthetic data (n_cells={}, duration={}s)...'.format(n_cells, duration))
-    dff, true_spikes, _, _, firing_rates, _ = generate_synthetic_data(
-        n_cells=n_cells, fs=fs, duration=duration, tau=tau
-    )
+    traces_path = os.path.join(data_dir, 'firing_rate_sensitivity_traces.npz')
+    fix_only = run_matlab_fix and not (run_mine or run_oasis or run_cascade or run_matlab)
+    if fix_only and os.path.exists(traces_path):
+        print('Loading the saved firing-rate traces from {}...'.format(traces_path))
+        tr = np.load(traces_path, allow_pickle=True)
+        dff          = tr['dff']
+        true_spikes  = [np.asarray(t, dtype=float) for t in tr['spikes_true']]
+        firing_rates = tr['firing_rates']
+        n_cells      = dff.shape[0]
+    else:
+        if fix_only:
+            print('No saved traces at {} -- simulating new cells, which the other '
+                  'methods have not seen.'.format(traces_path))
+        print('Generating synthetic data (n_cells={}, duration={}s)...'.format(n_cells, duration))
+        dff, true_spikes, _, _, firing_rates, _ = generate_synthetic_data(
+            n_cells=n_cells, fs=fs, duration=duration, tau=tau
+        )
     true_events = [helpers.make_event_ground_truth(s, tau) for s in true_spikes]
     npz_spikes  = {'true': true_spikes}
     npz_calcium = {}
@@ -829,6 +955,28 @@ def benchmark_firing_rate_sensitivity(data_dir, run_oasis=True, run_matlab=True,
             npz_spikes['trad_mcmc'] = trad_spikes_all
             _save_records(all_results, partial_path)
 
+    if run_matlab_fix:
+
+        print('\nRunning {} ({} workers)...'.format(CAIMAN_FIX_MODEL, matlab_workers))
+        def _run_fix():
+            fix_spikes, sweeps, elapsed, timing = _run_caiman_fix(
+                dff, fs, tau, 'auto', matlab_workers)
+            return ({'Experiment': 'Firing_Rate', 'Model': CAIMAN_FIX_MODEL, 'Time': elapsed,
+                     **_fix_extra(timing)},
+                    {'spikes': np.array(fix_spikes, dtype=object),
+                     'cell_times': np.asarray(timing['cell_times'], dtype=float)})
+        try:
+            _, arrays = _run_caiman_checkpointed(data_dir, 'Firing_Rate', 0, 0, _run_fix,
+                                                 tag='_fix', label=CAIMAN_FIX_MODEL)
+            fix_spikes = list(arrays['spikes'])
+            for i in range(n_cells):
+                all_results.append(per_cell(CAIMAN_FIX_MODEL, i, fix_spikes[i],
+                                            float(arrays['cell_times'][i])))
+            npz_spikes['trad_mcmc_fix'] = fix_spikes
+        except Exception as exc:
+            print('  {} failed: {}'.format(CAIMAN_FIX_MODEL, exc))
+        _save_records(all_results, partial_path)
+
     if run_oasis:
         print('\nRunning OASIS...')
         try:
@@ -865,7 +1013,7 @@ def benchmark_firing_rate_sensitivity(data_dir, run_oasis=True, run_matlab=True,
             npz_save[f'spikes_{k}'] = np.array(v, dtype=object)
         for k, v in npz_calcium.items():
             npz_save[f'calcium_{k}'] = v
-        np.savez(os.path.join(data_dir, 'firing_rate_sensitivity_traces.npz'), **npz_save)
+        _save_traces(traces_path, npz_save)
 
     return
 
@@ -873,7 +1021,6 @@ _CASCADE_SR_SEED     = 77
 _CASCADE_SR_N_CELLS  = 50
 _CASCADE_SR_DURATION = 300
 _CASCADE_SR_TAU      = 1.2
-
 
 def benchmark_cascade_sample_rate(data_dir, run_cascade=True):
     from simulation_helpers import generate_synthetic_data
@@ -964,7 +1111,7 @@ def print_summary(data_dir=_DEFAULT_DATA_DIR):
     prec_col = 'Precision' if USE_STRICT_ACCURACY else 'Precision_window'
     rec_col  = 'Recall'    if USE_STRICT_ACCURACY else 'Recall_window'
     fb_col   = 'F1'        if USE_STRICT_ACCURACY else 'F1_window'
-    models_order = ['OMSI', 'CaImAn MCMC', 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
+    models_order = ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
 
     header = '{:<14} {:<12} {:>8}  {:<14} {:<14} {:<14} {:<14} {:<12}'.format(
         'Experiment', 'Model', 'Var', 'Fbeta', 'Precision', 'Recall', 'CosMIC', 'Time (s)')
@@ -1149,7 +1296,7 @@ def print_summary(data_dir=_DEFAULT_DATA_DIR):
 
 def run_test(data_dir=_DEFAULT_DATA_DIR, run_omsi=True, run_matlab=True,
              run_oasis=True, run_cascade=True, repeats=1, matlab_repeats=1,
-             populations=1):
+             populations=1, run_matlab_fix=True, matlab_workers=CAIMAN_FIX_WORKERS):
     os.makedirs(data_dir, exist_ok=True)
 
     ext = None
@@ -1160,7 +1307,8 @@ def run_test(data_dir=_DEFAULT_DATA_DIR, run_omsi=True, run_matlab=True,
         print('  Loaded {} CaImAn MCMC records across all benchmarks.'.format(total))
 
     kw_shared = dict(run_oasis=run_oasis, run_mine=run_omsi, run_cascade=run_cascade,
-                     run_matlab=run_matlab)
+                     run_matlab=run_matlab, run_matlab_fix=run_matlab_fix,
+                     matlab_workers=matlab_workers)
 
     print('=== Sweeps benchmark ===')
     benchmark_sweeps(data_dir, **kw_shared, repeats=repeats, matlab_repeats=matlab_repeats,
@@ -1177,8 +1325,9 @@ def run_test(data_dir=_DEFAULT_DATA_DIR, run_omsi=True, run_matlab=True,
     print('\n=== Firing-rate sensitivity benchmark ===')
     benchmark_firing_rate_sensitivity(data_dir, **kw_shared,
                                       matlab_records=(ext['firing_rate'] or None) if ext else None)
-    print('\n=== CASCADE 7.5 Hz vs 30 Hz comparison ===')
-    benchmark_cascade_sample_rate(data_dir, run_cascade=run_cascade)
+    if run_cascade:
+        print('\n=== CASCADE 7.5 Hz vs 30 Hz comparison ===')
+        benchmark_cascade_sample_rate(data_dir, run_cascade=run_cascade)
     print('\nTest mode complete.')
 
 
@@ -1448,6 +1597,7 @@ def _load_benchmark_tables(data_dir):
     ext = _load_external_matlab_data()
     ext_benchmark_keys = ['sweeps', 'scalability', 'params', 'noise_sensitivity']
     ext_records = []
+    # Locally re-run (Experiment, Model) pairs take precedence over the precomputed ones.
     local_pairs = set(zip(combined['Experiment'], combined['Model']))
     for key in ext_benchmark_keys:
         ext_records.extend(r for r in ext[key]
@@ -1486,7 +1636,7 @@ def _load_benchmark_tables(data_dir):
                 exp   = str(extra_gpu_tbl['Experiment'][i])
                 model = str(extra_gpu_tbl['Model'][i])
                 if model != 'CASCADE_GPU' or exp not in ('Cell_Scaling', 'Duration_Scaling'):
-                    continue
+                    continue  # this file should only ever hold these, but don't trust it blindly
                 xcol = 'N_Cells' if exp == 'Cell_Scaling' else 'Duration'
                 xval = float(extra_gpu_tbl[xcol][i])
                 already_real = (
@@ -1495,7 +1645,7 @@ def _load_benchmark_tables(data_dir):
                     (combined.get(xcol, np.array([])).astype(float) == xval)
                 ) if combined else np.array([], dtype=bool)
                 if np.any(already_real):
-                    continue
+                    continue  # the real benchmark already has this point -- prefer it
                 keep_rows.append({k: extra_gpu_tbl[k][i] for k in extra_gpu_tbl})
             if keep_rows:
                 combined = _tbl_concat([combined, _records_to_tbl(keep_rows)])
@@ -1577,23 +1727,23 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     scaling_stats = []
 
     _legend_labels = {
-        'OMSI': 'OMSI', 'CaImAn MCMC': 'CaImAn MCMC', 'OASIS': 'OASIS',
-        'CASCADE_GPU': 'CASCADE (GPU)', 'CASCADE_CPU': 'CASCADE (CPU)',
+        'OMSI': 'OMSI', 'CaImAn MCMC': 'CaImAn MCMC', CAIMAN_FIX_MODEL: CAIMAN_FIX_LABEL,
+        'OASIS': 'OASIS', 'CASCADE_GPU': 'CASCADE (GPU)', 'CASCADE_CPU': 'CASCADE (CPU)',
     }
     legend_handles = [
         plt.Line2D([0], [0], color=COLORS[m], linestyle='-',
                    label=_legend_labels[m])
-        for m in ['OMSI', 'CaImAn MCMC', 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
+        for m in ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
     ]
 
     _legend_labels1 = {
-        'OMSI': 'OMSI', 'CaImAn MCMC': 'CaImAn MCMC', 'OASIS': 'OASIS',
-        'CASCADE_GPU': 'CASCADE',
+        'OMSI': 'OMSI', 'CaImAn MCMC': 'CaImAn MCMC', CAIMAN_FIX_MODEL: CAIMAN_FIX_LABEL,
+        'OASIS': 'OASIS', 'CASCADE_GPU': 'CASCADE',
     }
     legend_handles1 = [
         plt.Line2D([0], [0], color=COLORS[m], linestyle='-',
                    label=_legend_labels1[m])
-        for m in ['OMSI', 'CaImAn MCMC', 'OASIS', 'CASCADE_GPU']
+        for m in ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU']
     ]
 
 
@@ -1609,7 +1759,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     figA, axA = plt.subplot_mosaic(mosaic_A, figsize=(7, 3.5), dpi=300,
                                     gridspec_kw={'height_ratios': [3, 2]})
 
-    for model in ['OMSI', 'CaImAn MCMC']:
+    for model in ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL]:
         m_rows = _tbl_filter(combined, 'Model', model)
         if _tbl_len(m_rows) == 0:
             continue
@@ -1625,7 +1775,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     axA['sweeps'].set_ylabel('compute time (min)')
     axA['sweeps'].set_yscale('log')
 
-    for model in ['CaImAn MCMC', 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU', 'OMSI']:
+    for model in ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU', 'OMSI']:
         m_rows = _tbl_filter(combined, 'Model', model)
         if _tbl_len(m_rows) == 0:
             continue
@@ -1644,7 +1794,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     axA['cells'].set_ylabel('compute time (min)')
     axA['cells'].set_yscale('log')
 
-    for model in ['CaImAn MCMC', 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU', 'OMSI']:
+    for model in ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU', 'OMSI']:
         if model.startswith('CASCADE') and dur_cascade_tbl:
             src = dur_cascade_tbl
         else:
@@ -1654,12 +1804,8 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
             continue
         subset = _tbl_sort(_tbl_filter(m_rows, 'Experiment', 'Duration_Scaling'), 'Duration')
         if _tbl_len(subset) > 0:
-            xs_d, med_d, mad_d = _time_by_x(subset, 'Duration', 60.0)
-            _plot_median_band(axA['duration'], xs_d, med_d, mad_d, COLORS.get(model, 'k'))
-            if model == 'CaImAn MCMC' and _CAIMAN_EST_DURATION / 60.0 not in xs_d:
-                axA['duration'].plot([xs_d[-1], _CAIMAN_EST_DURATION / 60.0],
-                                     [med_d[-1], _CAIMAN_EST_TIME / 60.0],
-                                     '-o', color=COLORS[model], ms=3)
+            _plot_median_band(axA['duration'], *_time_by_x(subset, 'Duration', 60.0),
+                              COLORS.get(model, 'k'))
             r2l, r2p, c = _fit_scaling(subset['Duration'], subset['Time'])
             scaling_stats.append({'Experiment': 'Duration_Scaling', 'Model': model,
                                    'Variable': 'Duration', 'Lin_R2': r2l,
@@ -1671,7 +1817,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     axA['duration'].set_xticks([0, 60, 120])
     axA['duration'].set_xticklabels(['0', '60', '120'])
 
-    for model in ['CaImAn MCMC', 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
+    for model in ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
         m_rows = _tbl_filter(combined, 'Model', model)
         if _tbl_len(m_rows) == 0:
             continue
@@ -1701,7 +1847,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     _rec_col_cell  = 'Recall_window'    if not USE_STRICT_ACCURACY else 'Recall'
 
     if _noise_cells is not None and _tbl_len(_noise_cells) > 0:
-        for model in ['CaImAn MCMC', 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
+        for model in ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
             if (_noise_cells['Model'] == model).sum() == 0:
                 continue
             color = COLORS.get(model, 'k')
@@ -1710,7 +1856,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
                 if len(sv) >= 2:
                     _plot_median_band(axA[ax_key], sv, med, mad, color)
     else:
-        for model in ['CaImAn MCMC', 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
+        for model in ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
             m_rows = _tbl_filter(combined, 'Model', model)
             if _tbl_len(m_rows) == 0:
                 continue
@@ -1732,7 +1878,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
         axA[ax_key].set_ylim(-0.05, 1.05)
         axA[ax_key].set_xscale('log')
 
-    figA.legend(handles=legend_handles, loc='upper center', ncol=5,
+    figA.legend(handles=legend_handles, loc='upper center', ncol=6,
                 bbox_to_anchor=(0.5, 1.02), frameon=False, fontsize=7)
 
     print('\nScaling statistics:')
@@ -1747,7 +1893,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     figA.subplots_adjust(wspace=20., hspace=0.55, top=0.88)
 
     for sfx in ('png', 'svg'):
-        out = os.path.join(data_dir, f'figure2A.{sfx}')
+        out = os.path.join(data_dir, f'benchmark1.{sfx}')
         figA.savefig(out, dpi=300, bbox_inches='tight')
         print('Saved: {}'.format(out))
     plt.close(figA)
@@ -1763,7 +1909,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
         gridspec_kw={'height_ratios': [2, 2, 3]},
     )
 
-    for model in ['CaImAn MCMC', 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
+    for model in ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'CASCADE_GPU', 'CASCADE_CPU', 'OASIS', 'OMSI']:
         m_rows = _tbl_filter(combined, 'Model', model)
         if _tbl_len(m_rows) == 0:
             continue
@@ -1803,7 +1949,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     figA.subplots_adjust(top=0.88)
 
     for sfx in ('png', 'svg'):
-        out = os.path.join(data_dir, f'figure2B.{sfx}')
+        out = os.path.join(data_dir, f'benchmark2.{sfx}')
         figB.savefig(out, dpi=300, bbox_inches='tight')
         print('Saved: {}'.format(out))
     plt.close(figB)
@@ -1904,6 +2050,7 @@ def _curve(tbl, experiment, xcol, col, model, exclude_x=(), drop_last=False,
         xv = np.array(subset[xcol], dtype=float)
         subset = {k: v[xv < np.nanmax(xv)] for k, v in subset.items()}
     med, _ = _median_mad_rows(subset, col)
+    # Repeated timing runs give several rows per x; the plotted value is their median.
     by_x = {}
     for x, v in zip(subset[xcol], med):
         by_x.setdefault(float(x) / x_scale, []).append(float(v))
@@ -1911,7 +2058,7 @@ def _curve(tbl, experiment, xcol, col, model, exclude_x=(), drop_last=False,
 
 
 def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
-    others = ['CaImAn MCMC', 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
+    others = ['CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
 
     print('\n' + '=' * 72)
     print('WILCOXON SIGNED-RANK TESTS (two-sided, OMSI = A)')
@@ -1920,7 +2067,7 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
     print('\n--- Line panels, paired across x (the plotted medians) ---')
     print('  Timing points are single wall-clock runs, so they can only be tested this way.')
     panels = [
-        ('A: time vs sweeps',     combined, 'Sweeps',           'Sweeps',   'Time',     ['CaImAn MCMC'], {}),
+        ('A: time vs sweeps',     combined, 'Sweeps',           'Sweeps',   'Time',     ['CaImAn MCMC', CAIMAN_FIX_MODEL], {}),
         ('A: time vs cells',      combined, 'Cell_Scaling',     'N_Cells',  'Time',     others, {'full_tbl': combined}),
         ('A: time vs duration',   dur_tbl,  'Duration_Scaling', 'Duration', 'Time',     others, {}),
         ('A: precision vs tau',   combined, 'Tau_Sensitivity',  'Tau',      _PREC_COL,  others, {'drop_last': True, 'full_tbl': combined}),
@@ -1961,6 +2108,7 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
                 continue
             print_test_row('A: {} vs SNR'.format(name), 'OMSI', other,
                            signed_rank([ref[x] for x in xs], [cur[x] for x in xs]))
+    print_test_footer()
 
     print('\n--- Timing panels, paired across repeats at each x ---')
     print('  Repeat r of every method ran on the same simulated data. With n < 6 repeats')
@@ -1979,7 +2127,8 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
     n_tested = 0
     print_test_header('Panel @ x')
     for label, tbl, experiment, xcol, models, x_fmt in [
-        ('A: time', combined, 'Sweeps',           'Sweeps',   ['CaImAn MCMC'], 'sweeps={:g}'),
+        ('A: time', combined, 'Sweeps',           'Sweeps',   ['CaImAn MCMC', CAIMAN_FIX_MODEL],
+         'sweeps={:g}'),
         ('A: time', combined, 'Cell_Scaling',     'N_Cells',  others,          'cells={:g}'),
         ('A: time', dur_tbl,  'Duration_Scaling', 'Duration', others,          'dur={:g}s'),
     ]:
@@ -1993,6 +2142,7 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
                 n_tested += 1
                 print_test_row('{} @ {}'.format(label, x_fmt.format(x)), 'OMSI', other,
                                signed_rank([ref[x][r] for r in reps], [cur[x][r] for r in reps]))
+    print_test_footer()
     if n_tested == 0:
         print('  (none: fewer than two repeats per point; run --mode timing --repeats N)')
 
@@ -2053,6 +2203,7 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
     for col, name in [(_PREC_COL, 'precision'), (_REC_COL, 'recall'),
                       (_FBETA_COL, 'F_beta'), ('COSMIC', 'CosMIC')]:
         _per_x('B: ' + name, 'Fs_Sensitivity', 'Fs', col, 'Fs={:g}Hz', exclude_x=(100.0,))
+    print_test_footer()
 
     print('\n--- Accuracy panels, paired across populations at each x ---')
     print('  Each value is one population\'s median across cells; population k of every')
@@ -2111,6 +2262,7 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
                     n_pop_tests += 1
                     print_test_row('A: {} @ SNR={:g}'.format(name, snr), 'OMSI', other,
                                    signed_rank([ref[pv] for pv in pops], [cur[pv] for pv in pops]))
+    print_test_footer()
     if n_pop_tests == 0:
         print('  (none: only one population saved; run --mode tau-noise --populations N)')
 
@@ -2136,10 +2288,11 @@ def _print_signed_rank_tests(combined, dur_tbl, noise_cells, data_dir):
         print_test_header('Metric')
         for key, label in [('fb', 'F_beta'), ('cosmic', 'CosMIC')]:
             print_test_row(label, '7.5 Hz', '30 Hz', test(d[f'{key}_7'], d[f'{key}_30']))
+        print_test_footer()
     else:
         print('  No data at {} (run --mode cascade-samplerate).'.format(npz_path))
 
-    print('\n  Figure 2 has no bar plots. p-values are uncorrected for multiple comparisons.')
+    print('\n  The benchmark figures have no bar plots. p-values are Holm-corrected within each table above.')
     print('  With n < 6 pairs the smallest two-sided signed-rank p is 0.0625.')
 
 
@@ -2147,15 +2300,15 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
     combined, dur_cascade_tbl = _load_benchmark_tables(data_dir)
     noise_cells = _load_noise_cells(data_dir)
 
-    all_models = ['OMSI', 'CaImAn MCMC', 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
+    all_models = ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
     acc_cols   = [(_PREC_COL, 'Precision', '.3f', 1.0), (_REC_COL, 'Recall', '.3f', 1.0)]
 
     print('\n' + '=' * 72)
-    print('FIGURE 2 STATISTICS')
+    print('BENCHMARK STATISTICS')
     print('=' * 72)
 
     print('\n--- Compute time vs # sweeps ---')
-    _print_time_experiment(combined, 'Sweeps', 'Sweeps', ['OMSI', 'CaImAn MCMC'],
+    _print_time_experiment(combined, 'Sweeps', 'Sweeps', ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL],
                            x_label='Sweeps')
 
     print('\n--- Compute time vs # cells ---')
@@ -2163,6 +2316,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
                            x_label='Cells', full_tbl=combined)
 
     print('\n--- Compute time vs recording duration ---')
+    # Match the figure: CASCADE duration rows come from the alternate directory when available.
     dur_tbl = combined
     if dur_cascade_tbl:
         not_cascade = np.array([not str(m).startswith('CASCADE') for m in combined['Model']], dtype=bool)
@@ -2173,7 +2327,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
     print('\n--- Scaling fits (compute time) ---')
     print('  {:<18} {:<14} {:>8} {:>9}  {}'.format('Experiment', 'Model', 'Lin R^2', 'Poly R^2', 'Fit'))
     for experiment, xcol, models, src in [
-        ('Sweeps',           'Sweeps',   ['OMSI', 'CaImAn MCMC'], combined),
+        ('Sweeps',           'Sweeps',   ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL], combined),
         ('Cell_Scaling',     'N_Cells',  all_models,               combined),
         ('Duration_Scaling', 'Duration', all_models,               dur_tbl),
     ]:
@@ -2239,29 +2393,22 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(
-        description='Figure 2: scaling and sensitivity benchmarks'
+        description='Benchmarks 1 and 2: scaling and sensitivity benchmarks'
     )
     parser.add_argument('--mode', required=True,
                         choices=['test', 'plot', 'print', 'noise-cells', 'cascade-samplerate',
-                                 'fs-sensitivity', 'timing', 'tau-noise'],
-                        help='"test" runs all benchmarks; "plot" generates the figure; '
-                             '"print" prints the plotted values without rendering; '
-                             '"noise-cells" runs only the noise sensitivity benchmark and writes '
-                             'benchmark_noise_sensitivity_cells.npz without touching other result files; '
-                             '"cascade-samplerate" runs only the CASCADE 7.5Hz-vs-30Hz comparison '
-                             'and writes cascade_7p5_vs_30hz_data.npz without touching other result files; '
-                             '"fs-sensitivity" re-runs only the sample-rate sweep and replaces the '
-                             'Fs_Sensitivity rows of benchmark_params_partial.npz (tau rows are kept); '
-                             '"timing" re-runs only the sweeps, cell-count and duration timing '
-                             'benchmarks, --repeats times each; '
-                             '"tau-noise" re-runs only the tau and noise sweeps (bottom row of 2A) '
-                             'on --populations independent populations')
+                                 'fs-sensitivity', 'timing', 'tau-noise', 'caiman-fix'])
     parser.add_argument('--data-dir', default=_DEFAULT_DATA_DIR,
                         help='Directory for reading/writing result files')
     parser.add_argument('--no-omsi',   action='store_true', help='Skip OMSI')
     parser.add_argument('--no-matlab',  action='store_true', help='Skip MATLAB')
     parser.add_argument('--no-oasis',   action='store_true', help='Skip OASIS')
     parser.add_argument('--no-cascade', action='store_true', help='Skip CASCADE')
+    parser.add_argument('--no-matlab-fix', action='store_true',
+                        help='Skip the corrected CaImAn MCMC')
+    parser.add_argument('--matlab-workers', type=int, default=CAIMAN_FIX_WORKERS,
+                        help='MATLAB parfor workers for the corrected CaImAn MCMC '
+                             '(default {})'.format(CAIMAN_FIX_WORKERS))
     parser.add_argument('--repeats', type=int, default=1,
                         help='Repeats of each timing point (test and timing modes)')
     parser.add_argument('--matlab-repeats', type=int, default=None,
@@ -2287,6 +2434,21 @@ if __name__ == '__main__':
                 repeats        = args.repeats,
                 matlab_repeats = matlab_repeats,
                 populations    = args.populations,
+                run_matlab_fix = not args.no_matlab_fix,
+                matlab_workers = args.matlab_workers,
+            )
+        elif args.mode == 'caiman-fix':
+            run_test(
+                data_dir       = args.data_dir,
+                run_omsi       = False,
+                run_matlab     = False,
+                run_oasis      = False,
+                run_cascade    = False,
+                repeats        = args.repeats,
+                matlab_repeats = matlab_repeats,
+                populations    = args.populations,
+                run_matlab_fix = True,
+                matlab_workers = args.matlab_workers,
             )
         elif args.mode == 'timing':
             os.makedirs(args.data_dir, exist_ok=True)
@@ -2295,7 +2457,9 @@ if __name__ == '__main__':
                              run_mine    = not args.no_omsi,
                              run_cascade = not args.no_cascade,
                              repeats        = args.repeats,
-                             matlab_repeats = matlab_repeats)
+                             matlab_repeats = matlab_repeats,
+                             run_matlab_fix = not args.no_matlab_fix,
+                             matlab_workers = args.matlab_workers)
             print('=== Sweeps benchmark ===')
             benchmark_sweeps(args.data_dir, **timing_kw)
             print('\n=== Scalability benchmark ===')
@@ -2311,6 +2475,8 @@ if __name__ == '__main__':
                 run_cascade = not args.no_cascade,
                 cells_only  = True,
                 populations = args.populations,
+                run_matlab_fix = not args.no_matlab_fix,
+                matlab_workers = args.matlab_workers,
             )
         elif args.mode == 'cascade-samplerate':
             os.makedirs(args.data_dir, exist_ok=True)
@@ -2327,6 +2493,8 @@ if __name__ == '__main__':
                 run_cascade = not args.no_cascade,
                 experiments = ('fs',),
                 populations = args.populations,
+                run_matlab_fix = not args.no_matlab_fix,
+                matlab_workers = args.matlab_workers,
             )
         elif args.mode == 'tau-noise':
             os.makedirs(args.data_dir, exist_ok=True)
@@ -2334,7 +2502,9 @@ if __name__ == '__main__':
                           run_matlab  = not args.no_matlab,
                           run_mine    = not args.no_omsi,
                           run_cascade = not args.no_cascade,
-                          populations = args.populations)
+                          populations = args.populations,
+                          run_matlab_fix = not args.no_matlab_fix,
+                          matlab_workers = args.matlab_workers)
             print('=== Tau sensitivity ===')
             benchmark_params(args.data_dir, experiments=('tau',), **acc_kw)
             print('\n=== Noise sensitivity ===')

@@ -4,7 +4,7 @@ figures/compare_binned_rates.py
 
 Compare continuous-time inference outputs against a ground-truth spike rate
 binned to match the native imaging sample rate, for the CASCADE 7.5 Hz vs
-30 Hz comparison (figure 2B) and the Allen Institute benchmark (figure 3).
+30 Hz comparison (benchmark 2) and the Allen Institute benchmark (allen_ground_truth).
 
 DMM, July 2026
 """
@@ -380,7 +380,7 @@ def _plot_allen_binned_grid(results, out_dir):
 
 def main(fig2_data_dir=_DEFAULT_FIG2_DATA_DIR, fig3_data_dir=_DEFAULT_FIG3_DATA_DIR,
         out_dir=None):
-    print('=== CASCADE 7.5 Hz vs 30 Hz binned-rate comparison (figure 2B) ===')
+    print('=== CASCADE 7.5 Hz vs 30 Hz binned-rate comparison (benchmark 2) ===')
     cascade_results = compare_cascade_samplerate(fig2_data_dir)
 
     fig, (ax_corr, ax_resid) = plt.subplots(1, 2, figsize=(4.5, 3), dpi=300)
@@ -394,7 +394,7 @@ def main(fig2_data_dir=_DEFAULT_FIG2_DATA_DIR, fig3_data_dir=_DEFAULT_FIG3_DATA_
         print('Saved: {}.'.format(out_path))
     plt.close(fig)
 
-    print('\n=== Allen dataset binned-rate comparison (figure 3) ===')
+    print('\n=== Allen dataset binned-rate comparison (allen_ground_truth) ===')
     allen_results = compare_allen_binned_rates(fig3_data_dir)
     out3 = out_dir if out_dir else fig3_data_dir
     os.makedirs(out3, exist_ok=True)
@@ -403,14 +403,11 @@ def main(fig2_data_dir=_DEFAULT_FIG2_DATA_DIR, fig3_data_dir=_DEFAULT_FIG3_DATA_
 
 if __name__ == '__main__':
 
-    parser = argparse.ArgumentParser(
-        description='Compare continuous-time inference outputs against a binned '
-                    'ground-truth spike rate for figures 2B and 3.'
-    )
+    parser = argparse.ArgumentParser()
     parser.add_argument('--fig2-data-dir', default=_DEFAULT_FIG2_DATA_DIR,
-                        help='Directory containing figure 2B cascade sample-rate output files')
+                        help='Directory containing benchmark 2 cascade sample-rate output files')
     parser.add_argument('--fig3-data-dir', default=_DEFAULT_FIG3_DATA_DIR,
-                        help='Directory containing figure 3 Allen benchmark output files')
+                        help='Directory containing allen_ground_truth Allen benchmark output files')
     parser.add_argument('--out-dir', default=None,
                         help='Directory to save figures (defaults to each source data dir)')
     args = parser.parse_args()

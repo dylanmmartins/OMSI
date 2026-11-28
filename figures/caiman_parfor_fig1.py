@@ -2,13 +2,12 @@
 """
 figures/caiman_parfor_fig1.py
 
-CaImAn MCMC on figure 1's population with cells spread across a parfor pool.
+CaImAn MCMC on intro.py's population with cells spread across a parfor pool.
 
 October 2026
 """
 
 import argparse
-import glob
 import os
 import subprocess
 import tempfile
@@ -148,29 +147,6 @@ end
 """
 
 
-def _has_parallel_toolbox(exe):
-
-    root = os.path.dirname(os.path.dirname(os.path.abspath(exe)))
-    return os.path.isdir(os.path.join(root, 'toolbox', 'parallel'))
-
-
-def _find_matlab_with_pct(explicit=None):
-
-    exe = R.find_matlab(explicit)
-    if exe is None or explicit or _has_parallel_toolbox(exe):
-        return exe
-    candidates = glob.glob(r'C:\Program Files\MATLAB\R*\bin\matlab.exe') + \
-                 glob.glob('/usr/local/MATLAB/R*/bin/matlab') + \
-                 glob.glob('/Applications/MATLAB_R*.app/bin/matlab')
-    candidates = sorted((c for c in candidates if _has_parallel_toolbox(c)),
-                        key=R._release_sort_key, reverse=True)
-    if candidates:
-        print('{} has no Parallel Computing Toolbox; using {} instead.'.format(exe, candidates[0]))
-        return candidates[0]
-    print('Warning: no MATLAB with the Parallel Computing Toolbox found; using {}.'.format(exe))
-    return exe
-
-
 def _write_wrapper(path, work_dir, input_mat, output_mat, cvx_root, caiman_root, shim_dir):
 
 
@@ -202,7 +178,7 @@ def run(data_dir=_DEFAULT_DATA_DIR, n_workers=0, n_cells=None, n_sweeps=500,
     print('Loaded {} cells x {} frames at {:g} Hz from {}.'.format(
         n_cells, dff.shape[1], fs, os.path.join(data_dir, _SOURCE_NPZ)))
 
-    exe = _find_matlab_with_pct(matlab_exe)
+    exe = R.find_matlab_with_pct(matlab_exe)
     if exe is None:
         raise RuntimeError('MATLAB not found. Put it on PATH or set MATLAB_EXECUTABLE.')
     cvx_root = R.find_toolbox(R._CVX_ENV, 'cvx')
@@ -215,6 +191,7 @@ def run(data_dir=_DEFAULT_DATA_DIR, n_workers=0, n_cells=None, n_sweeps=500,
     print('  cvx: {}'.format(cvx_root or 'not found'))
     print('  CaImAn-MATLAB: {}'.format(caiman_root or 'not found'))
 
+    data_dir = os.path.abspath(data_dir)
     work_dir = os.path.join(data_dir, 'caiman_parfor')
     os.makedirs(work_dir, exist_ok=True)
     input_mat = os.path.join(work_dir, 'mcmc_input.mat')
@@ -259,7 +236,7 @@ def run(data_dir=_DEFAULT_DATA_DIR, n_workers=0, n_cells=None, n_sweeps=500,
     print('  Time per cell (total / cells):                   {:9.3f} s'.format(total_time / n_cells))
     print('  Failed cells:                                    {:9d}'.format(int(np.isnan(cell_times).sum())))
     serial_scaled = serial_time * n_cells / serial_cells
-    print('  Figure 1 serial run (scaled to {} cells):       {:9.1f} s  -> speed-up {:.2f}x'.format(
+    print('  Intro serial run (scaled to {} cells):       {:9.1f} s  -> speed-up {:.2f}x'.format(
         n_cells, serial_scaled, serial_scaled / total_time))
     print('  Precision {:.3f} ± {:.3f}   Recall {:.3f} ± {:.3f}  (median ± MAD)'.format(
         np.nanmedian(prec), np.nanmedian(np.abs(prec - np.nanmedian(prec))),
@@ -277,15 +254,15 @@ def run(data_dir=_DEFAULT_DATA_DIR, n_workers=0, n_cells=None, n_sweeps=500,
 def main():
 
     parser = argparse.ArgumentParser(
-        description='CaImAn MCMC with parfor on figure 1\'s population')
+        description='CaImAn MCMC with parfor on intro.py\'s population')
     parser.add_argument('--data-dir', default=_DEFAULT_DATA_DIR,
-                        help='Figure 1 results directory (default: data/fig1_10hz)')
+                        help='intro.py results directory (default: data/fig1_10hz)')
     parser.add_argument('--workers', type=int, default=0,
                         help='parfor pool size (default 0: MATLAB default, one per physical core)')
     parser.add_argument('--n-cells', type=int, default=None,
                         help='Only run the first N cells (quick check)')
     parser.add_argument('--sweeps', type=int, default=500,
-                        help='MCMC sweeps per cell (default 500, as in figure 1)')
+                        help='MCMC sweeps per cell (default 500, as in intro.py)')
     parser.add_argument('--matlab', default=None,
                         help='MATLAB executable (default: newest with the Parallel Computing Toolbox)')
     args = parser.parse_args()

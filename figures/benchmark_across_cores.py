@@ -39,21 +39,21 @@ COLOR = '#4C72B0'
 def _load_population(fig1_npz=_FIG1_NPZ):
 
     if os.path.isfile(fig1_npz):
-        print('Loading figure 1 population from {}.'.format(fig1_npz))
+        print('Loading intro population from {}.'.format(fig1_npz))
         d = np.load(fig1_npz, allow_pickle=True)
         return d['noisy_traces'], list(d['true_spikes']), float(d['f'])
 
-    print('No figure 1 results at {}; regenerating its population.'.format(fig1_npz))
-    import figure1
+    print('No intro results at {}; regenerating its population.'.format(fig1_npz))
+    import intro
     from simulation_helpers import generate_synthetic_data
-    sim_snr = figure1.draw_sim_snr(figure1.N_CELLS)
+    sim_snr = intro.draw_sim_snr(intro.N_CELLS)
     noisy, true_spikes, _, _, _, _, _ = generate_synthetic_data(
-        n_cells=figure1.N_CELLS, fs=figure1.FS, duration=figure1.DURATION,
-        tau=figure1.TAU, measured_snr=sim_snr, amp_cv=figure1.AMP_CV,
-        tau_cv=figure1.TAU_CV, drift_sd=figure1.DRIFT_SD,
-        drift_timescale=figure1.DRIFT_TIMESCALE, return_params=True
+        n_cells=intro.N_CELLS, fs=intro.FS, duration=intro.DURATION,
+        tau=intro.TAU, measured_snr=sim_snr, amp_cv=intro.AMP_CV,
+        tau_cv=intro.TAU_CV, drift_sd=intro.DRIFT_SD,
+        drift_timescale=intro.DRIFT_TIMESCALE, return_params=True
     )
-    return noisy, list(true_spikes), float(figure1.FS)
+    return noisy, list(true_spikes), float(intro.FS)
 
 
 def _default_core_counts():
@@ -221,7 +221,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
 def main():
 
     parser = argparse.ArgumentParser(
-        description='OMSI wall-clock time vs. number of CPU cores on figure 1\'s population.'
+        description='OMSI wall-clock time vs. number of CPU cores on intro.py\'s population.'
     )
     parser.add_argument('--mode', default='run', choices=['run', 'plot', 'print', 'all'],
                         help='Run the benchmark, draw the figure, print the timings, '

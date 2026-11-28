@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-figures/figureS2.py
+figures/ground_truth_details.py
 
-Generates supplemental figure S2: per-sensor CosMIC distributions and example spike-raster cells.
+Per-sensor CosMIC distributions and example spike-raster cells.
 
 DMM, March 2026
 """
@@ -424,11 +424,11 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR, out_dir=_DEFAULT_OUT_DIR):
 
     os.makedirs(out_dir, exist_ok=True)
 
-    print('Loading figure4 results...')
+    print('Loading full_ground_truth results...')
     all_records = _load_all_records(data_dir)
     _patch_records_kurtosis(all_records, data_dir)
     if not all_records:
-        print('No results found in {}. Run figure4.py --mode test first.'.format(data_dir))
+        print('No results found in {}. Run full_ground_truth.py --mode test first.'.format(data_dir))
         return
     print('Loaded {} total records across {} methods.\n'.format(
         sum(len(v) for v in all_records.values()), len(all_records)))
@@ -497,7 +497,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR, out_dir=_DEFAULT_OUT_DIR):
                bbox_to_anchor=(0.5, 1.02), frameon=False, fontsize=7)
 
     for ext in ('png', 'svg'):
-        out = os.path.join(out_dir, f'figureS2.{ext}')
+        out = os.path.join(out_dir, f'ground_truth_details.{ext}')
         fig.savefig(out, bbox_inches='tight')
         print('\nSaved {}.'.format(out))
     plt.close(fig)
@@ -505,11 +505,9 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR, out_dir=_DEFAULT_OUT_DIR):
 
 def main():
 
-    parser = argparse.ArgumentParser(
-        description='Figure S2 -- per-sensor CosMIC distributions and example cells'
-    )
+    parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', default=_DEFAULT_DATA_DIR,
-                        help='figure4 data directory (default: data/fig4)')
+                        help='full_ground_truth data directory (default: data/fig4)')
     parser.add_argument('--out-dir', default=_DEFAULT_OUT_DIR,
                         help='output directory for saved figure (default: data/figS2)')
     args = parser.parse_args()

@@ -267,7 +267,7 @@ def run_test(data_dir=_DEFAULT_DATA_DIR, n_cells=10, n_init_cells=N_INIT_CELLS,
     dff, true_spikes, _, _, _, _ = generate_synthetic_data(
         n_cells=n_cells, fs=COND['fs'], duration=duration, tau=COND['tau'], snr=COND['snr'],
         bursty_frac=0.0, max_rate=MAX_RATE)
-    # Same params as the figure 2 OMSI runs.
+    # Same params as the benchmarks.py OMSI runs.
     params = {'f': COND['fs'], 'p': 2}
 
     todo = []

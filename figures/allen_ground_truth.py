@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-figures/figure3.py
+figures/allen_ground_truth.py
 
 Allen Institute data benchmark comparing OMSI, OASIS, CASCADE, and CaImAn MCMC.
 
@@ -32,7 +32,7 @@ from oasis.functions import deconvolve
 import OMSI
 from run_pnev_MCMC import run_matlab_pnevMCMC
 from OMSI._win_perf import no_power_throttling
-from stats_helpers import signed_rank, print_test_header, print_test_row
+from stats_helpers import signed_rank, print_test_header, print_test_row, print_test_footer
 
 _DEFAULT_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'fig3')
 _MATLAB_DATA_DIR  = r'C:\Users\dmartins\Documents\GitHub\OMSI\figures\data\fig3'
@@ -1724,7 +1724,7 @@ def _print_signed_rank_tests(alldata):
                                        tau=tau_val, zoom=zoom)
                 if len(a):
                     print_test_row(label, 'OMSI', other, signed_rank(a, b))
-    print('  p-values are uncorrected for multiple comparisons.')
+    print_test_footer()
 
 
 def _omsi_snr(trace):
@@ -1792,7 +1792,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR, matlab_data_dir=_MATLAB_DATA_DIR):
         return
 
     print('\n' + '='*80)
-    print('FIGURE 3 STATISTICS')
+    print('ALLEN GROUND TRUTH STATISTICS')
     print('='*80)
 
     _print_omsi_snr_exclusions(data_dir)
@@ -1892,7 +1892,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR, matlab_data_dir=_MATLAB_DATA_DIR):
 def main():
 
     parser = argparse.ArgumentParser(
-        description='Figure 3 -- Allen data benchmark'
+        description='Allen ground truth -- Allen data benchmark'
     )
     parser.add_argument('--mode', required=True,
                         choices=['test', 'omsi', 'cascade', 'oasis', 'plot', 'print'],

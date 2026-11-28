@@ -21,7 +21,6 @@ from scipy.optimize import minimize as _minimize
 
 import OMSI
 import OMSI.helpers as helpers
-from OMSI.sampler import _build_ef_nb
 from OMSI.get_init_sample import (
     get_init_sample,
     _get_sn, _estimate_time_constants, _ar_kernel, _block_nnls_deconv,
@@ -52,30 +51,62 @@ _FB_COLOR     = '#1AA7C4'
 _COSMIC_COLOR = '#9C2F8F'
 
 
-def _init_tau(Y_cell, fs, p=2):
+class _KernelBuilt(Exception):
+    pass
 
-    params = {'f': fs, 'p': p, 'defg': [0.6, 0.95]}
+
+def _sampler_default_supps(dff, params):
+
+    import OMSI.sampler as _sampler
+
+    build = _sampler._build_ef_nb
+    supps = np.full(len(dff), np.nan)
+
+    def _capture(*args):
+        out = build(*args)
+        raise _KernelBuilt(len(out[1]))
+
+    _sampler._build_ef_nb = _capture
     try:
-        SAM = get_init_sample(Y_cell, params)
-        g   = np.atleast_1d(SAM['g']).flatten()
-        gr  = np.sort(np.real(np.roots(np.concatenate(([1.0], -g)))))
-        gr  = np.clip(gr, 1e-10, 0.998)
-        tau = -1.0 / np.log(gr)
-        if p == 1:
-            tau[0] = np.inf
-        return tau, gr, float(gr[1] - gr[0])
-    except Exception:
-        gr  = np.array([0.6, 0.95])
-        tau = -1.0 / np.log(gr)
-        return tau, gr, float(gr[1] - gr[0])
+        for i, y in enumerate(dff):
+            p = {k: v for k, v in params.items() if k != 'T_supp'}
+            try:
+                _sampler.cont_ca_sampler(np.asarray(y).copy(), p)
+            except _KernelBuilt as stop:
+                supps[i] = stop.args[0]
+    finally:
+        _sampler._build_ef_nb = build
+    return supps
 
 
-def _default_T_supp(tau, diff_gr, T, p=2, prec=1e-2):
+def _T_supp_idx(d):
 
-    t_arr = np.arange(T + 1, dtype=np.float64)
-    _, ef_d, _, _, _ = _build_ef_nb(tau, diff_gr, t_arr, T, p, prec)
+    ts, c = d['T_supp'], int(d['default_supp'][0])
+    idx = np.arange(len(ts))[1:-1]
+    return idx[np.abs(ts[idx] - c) != 1]
 
-    return len(ef_d)
+
+def _T_supp_default_s(d, data_dir):
+
+    if 'default_supp_cells' in d.files:
+        cells = d['default_supp_cells']
+    else:
+        cache = os.path.join(data_dir, 'T_supp_default_cells.npz')
+        if os.path.exists(cache):
+            cells = np.load(cache)['default_supp_cells']
+        else:
+            print('  T_supp_sweep.npz has no per-cell default support; computing it '
+                  'on a regenerated population (cached to {}).'.format(cache))
+            state = np.random.get_state()
+            np.random.seed(7)
+            dff, _, _ = _fig1_population(_N_CELLS, _DURATION)
+            np.random.set_state(state)
+            cells = _sampler_default_supps(dff, _T_SUPP_PARAMS)
+            np.savez(cache, default_supp_cells=cells)
+    return float(np.nanmedian(cells)) / _FS
+
+
+_T_SUPP_PARAMS = {'f': _FS, 'p': 2, 'auto_stop': True, 'upd_gam': 0}
 
 
 def _build_T_supp_grid(default_supp, T, n_shorter=8, n_longer=8):
@@ -102,13 +133,11 @@ def run_T_supp_sweep(data_dir):
     true_events = [helpers.make_event_ground_truth(s, _TAU) for s in true_spikes]
     n_frames = dff.shape[1]
 
-    tau_rep, gr_rep, diff_gr_rep = _init_tau(dff[0], _FS)
-    default_supp = _default_T_supp(tau_rep, diff_gr_rep, n_frames)
-    print('  Tau (frames): {:.2f}, {:.2f}  '
-          'gr: {:.4f}, {:.4f}'.format(
-              tau_rep[0], tau_rep[1], gr_rep[0], gr_rep[1]))
-    print('  Default T_supp (prec=1e-2): {} / {} frames'.format(
-        default_supp, n_frames))
+    default_cells = _sampler_default_supps(dff, _T_SUPP_PARAMS)
+    default_supp = int(round(np.nanmedian(default_cells)))
+    print('  Default T_supp (prec=1e-2), per cell: median {} frames, IQR {:.0f}-{:.0f} '
+          '(of {} frames)'.format(default_supp, *np.nanpercentile(default_cells, [25, 75]),
+                                 n_frames))
 
     T_supp_grid = _build_T_supp_grid(default_supp, n_frames)
     print('  Sweep ({} values): {}'.format(len(T_supp_grid), T_supp_grid))
@@ -117,13 +146,7 @@ def run_T_supp_sweep(data_dir):
     for ts in T_supp_grid:
         label = 'T' if ts == n_frames else str(ts)
         print('\n  T_supp={} ...'.format(ts))
-        params = {
-            'f':         _FS,
-            'p':         2,
-            'auto_stop': True,
-            'upd_gam':   0,
-            'T_supp':    ts,
-        }
+        params = dict(_T_SUPP_PARAMS, T_supp=ts)
         try:
             t0  = time.time()
             res = OMSI.deconv(dff, params=params, benchmark=True)
@@ -185,6 +208,7 @@ def run_T_supp_sweep(data_dir):
         med_cosmic  = np.array([r['med_cosmic']      for r in rows]),
         mad_cosmic   = np.array([r['mad_cosmic']       for r in rows]),
         default_supp = np.array([default_supp]),
+        default_supp_cells = default_cells,
         n_frames     = np.array([n_frames]),
     )
     print('\nSaved to {}.'.format(out_path))
@@ -204,8 +228,7 @@ def plot_T_supp_sweep(data_dir):
     sf1          = d['mad_f1']
     mcos         = d['med_cosmic']
     scos         = d['mad_cosmic']
-    default_supp = int(d['default_supp'][0])
-    n_frames     = int(d['n_frames'][0])
+    default_s    = _T_supp_default_s(d, data_dir)
 
     fig, axes = plt.subplots(1, 2, figsize=(4.8, 2.25), dpi=300)
 
@@ -213,14 +236,12 @@ def plot_T_supp_sweep(data_dir):
         (axes[0], mt,  st,  'time per cell (sec)'),
         (axes[1], mf1, sf1, '$F_\\beta$'),
     ]:
-        mask = np.arange(len(T_supp))[1:-1]
-        mask = np.hstack([mask[0:4], mask[5], mask[7:]]).astype(int)
-        print(mask)
+        mask = _T_supp_idx(d)
         ax.plot(T_supp[mask] * (1.0 / _FS), y[mask], '.-', color=_COLOR, zorder=3)
         if ylabel == 'time per cell (sec)':
             ax.fill_between(T_supp[mask] * (1.0 / _FS), y[mask] - yerr[mask], y[mask] + yerr[mask],
                             color=_COLOR, alpha=0.25, linewidth=0)
-        ax.axvline(default_supp * (1.0 / _FS), color='k', linestyle='--',
+        ax.axvline(default_s, color='k', linestyle='--',
                    linewidth=0.8, alpha=0.6, label='default')
         ax.set_xlabel('$T_{supp}$ (sec)')
         ax.set_ylabel(ylabel)
@@ -1124,10 +1145,9 @@ def plot_combined_opt(data_dir):
     sf1          = d['mad_f1']
     mns          = d['med_nsweeps']
     sns          = d['mad_nsweeps']
-    default_supp = int(d['default_supp'][0])
+    default_s    = _T_supp_default_s(d, data_dir)
 
-    mask = np.arange(len(T_supp))[1:-1]
-    mask = np.hstack([mask[0:4], mask[5], mask[7:]]).astype(int)
+    mask = _T_supp_idx(d)
 
     for ax, y, yerr, ylabel in [
         (axes[0, 0], mt,  st,  'time per cell (sec)'),
@@ -1137,7 +1157,7 @@ def plot_combined_opt(data_dir):
                         y[mask] - yerr[mask], y[mask] + yerr[mask],
                         color=_COLOR, alpha=0.25, linewidth=0)
         ax.plot(T_supp[mask] * (1.0 / _FS), y[mask], '.-', color=_COLOR, zorder=3)
-        ax.axvline(default_supp * (1.0 / _FS), color='k', linestyle='--',
+        ax.axvline(default_s, color='k', linestyle='--',
                    linewidth=0.8, alpha=0.6)
         ax.set_xlabel('$T_{supp}$ (sec)')
         ax.set_ylabel(ylabel)
@@ -1150,7 +1170,7 @@ def plot_combined_opt(data_dir):
 
     _sweeps_panel(axes[0, 2], T_supp[mask] * (1.0 / _FS), mns[mask], sns[mask],
                   '$T_{supp}$ (sec)')
-    axes[0, 2].axvline(default_supp * (1.0 / _FS), color='k', linestyle='--',
+    axes[0, 2].axvline(default_s, color='k', linestyle='--',
                        linewidth=0.8, alpha=0.6)
 
     d           = np.load(conv_tol_path)
@@ -1401,8 +1421,7 @@ def plot_combined_opt_add_move(data_dir):
         return None, None
 
     d = np.load(paths['T_supp_sweep'])
-    idx = np.arange(len(d['T_supp']))[1:-1]
-    idx = np.hstack([idx[0:4], idx[5], idx[7:]]).astype(int)
+    idx = _T_supp_idx(d)
     xs = d['T_supp'].astype(float)[idx] / _FS
     cos, cos_e = _cosmic_or_none(d, 'T_supp_sweep.npz')
     ax_acc = _next_ax()
@@ -1414,7 +1433,7 @@ def plot_combined_opt_add_move(data_dir):
     ax.set_ylabel('time per cell (sec)')
     _sweeps_mean(_next_ax(), xs, d, 'T_supp_sweep.npz', idx, color=_AM_LINE_COLOR)
     for ax in fig.axes[-3:]:
-        _default_line(ax, int(d['default_supp'][0]) / _FS)
+        _default_line(ax, _T_supp_default_s(d, data_dir))
         ax.set_xscale('log')
         ax.set_xlim(xs.min(), xs.max())
         ax.set_xlabel('$T_{supp}$ (sec)')
@@ -1523,7 +1542,7 @@ def _nearest(x, v):
 
 
 def _p_fmt(res):
-    return 'n/a' if not np.isfinite(res['p']) else '{:.2g}'.format(res['p'])
+    return 'n/a' if not np.isfinite(res['p_adj']) else '{:.2g}'.format(res['p_adj'])
 
 
 def _sweep_rows(rows, panel, x, x_fmt, default, fb, fb_e, cos, cos_e, t, t_e):
@@ -1553,7 +1572,7 @@ def _print_table(header, rows):
 
 def print_results(data_dir):
 
-    from stats_helpers import signed_rank
+    from stats_helpers import signed_rank, adjust
 
     def _load(name):
         p = os.path.join(data_dir, name + '.npz')
@@ -1563,8 +1582,9 @@ def print_results(data_dir):
         return np.load(p, allow_pickle=True)
 
     print('\ncombined_init_comparison (median ± MAD across cells; paired Wilcoxon '
-          'signed-rank, NNLS vs FOOPSI)\n')
+          'signed-rank, NNLS vs FOOPSI, Holm-corrected across the table)\n')
     rows = []
+    tests = []
     d1, d2 = _load('init_comparison'), _load('omsi_init_comparison')
     if d1 is not None:
         fs = float(d1['fs'][0])
@@ -1573,8 +1593,9 @@ def print_results(data_dir):
             n, T / fs, fs, _TAU), '', '', '', ''))
         tn, tf = d1['nnls_times'] * 1e3, d1['foopsi_times'] * 1e3
         res = signed_rank(tn, tf)
+        tests.append(res)
         rows.append(('init time (ms/cell)', '', _pm(np.median(tn), _mad(tn), '{:.1f}'),
-                     _pm(np.median(tf), _mad(tf), '{:.1f}'), _p_fmt(res),
+                     _pm(np.median(tf), _mad(tf), '{:.1f}'), res,
                      'FOOPSI/NNLS {:.1f}x; NNLS faster on {:.0f}% of cells'.format(
                          np.median(tf) / np.median(tn), 100 * np.mean(tn < tf))))
         r = _spike_corrs(d1['nnls_sp'], d1['foopsi_sp'], fs)
@@ -1591,14 +1612,17 @@ def print_results(data_dir):
                 ('OMSI F_beta', d2['nnls_fb'], d2['foopsi_fb'], '{:.3f}', 1)]:
             a, b = np.asarray(a, float) * scale, np.asarray(b, float) * scale
             res = signed_rank(a, b)
+            tests.append(res)
             rows.append((label, '', _pm(np.nanmedian(a), _mad(a), fmt),
-                         _pm(np.nanmedian(b), _mad(b), fmt), _p_fmt(res),
+                         _pm(np.nanmedian(b), _mad(b), fmt), res,
                          'n={}; median paired diff {}'.format(
                              res['n'], ('{:+' + fmt[2:]).format(res['med_diff']))))
         fn, ff = d2['nnls_fb'], d2['foopsi_fb']
         rows.append(('F_beta = 0 (not in scatter)', '', str(int(np.sum(fn <= 0))),
                      str(int(np.sum(ff <= 0))), '', 'cells'))
-    _print_table(('quantity', 'setting', 'NNLS', 'FOOPSI', 'p', 'note'), rows)
+    adjust(tests)
+    rows = [tuple(_p_fmt(v) if isinstance(v, dict) else v for v in r) for r in rows]
+    _print_table(('quantity', 'setting', 'NNLS', 'FOOPSI', 'p (Holm)', 'note'), rows)
 
     print('\n\ncombined_opt_add_move (F_beta, CosMIC, time: median ± MAD across cells)\n')
     rows = []
@@ -1606,10 +1630,9 @@ def print_results(data_dir):
 
     d = _load('T_supp_sweep')
     if d is not None:
-        idx = np.arange(len(d['T_supp']))[1:-1]
-        idx = np.hstack([idx[0:4], idx[5], idx[7:]]).astype(int)
+        idx = _T_supp_idx(d)
         x = d['T_supp'].astype(float)[idx] / _FS
-        i0 = _sweep_rows(rows, 'T_supp (s)', x, '{:.2f}', int(d['default_supp'][0]) / _FS,
+        i0 = _sweep_rows(rows, 'T_supp (s)', x, '{:.2f}', _T_supp_default_s(d, data_dir),
                          d['med_f1'][idx], d['mad_f1'][idx],
                          d['med_cosmic'][idx] if 'med_cosmic' in d.files else None,
                          d['mad_cosmic'][idx] if 'mad_cosmic' in d.files else None,
@@ -1618,7 +1641,7 @@ def print_results(data_dir):
         for i in range(len(x)):
             sweep_rows.append(('T_supp (s)', '{:.2f}'.format(x[i]),
                                '{:.0f} [{:.0f}-{:.0f}]'.format(m[i], lo[i], hi[i]),
-                               'default' if i == i0 else ''))
+                               'nearest to default' if i == i0 else ''))
         rows.append(('', '', '', '', '', ''))
         print('T_supp: {} cells, {:.0f} s each.'.format(
             d['nsweeps_cells'].shape[1], int(d['n_frames'][0]) / _FS))
@@ -2158,7 +2181,7 @@ def print_snr_stats(fig4_data_dir):
             snr   = (peak - b) / (noise + 1e-9)
             snr_by_sensor.setdefault(sensor, []).append(snr)
 
-    print('SNR statistics by sensor (figure4 datasets):')
+    print('SNR statistics by sensor (full_ground_truth datasets):')
     print('  {:<12}  {:>5}  {:>20}'.format('Sensor', 'n', 'SNR (med ± MAD)'))
     print('  {}  {}  {}'.format('-' * 12, '-' * 5, '-' * 20))
     for sensor in _SNR_SENSOR_ORDER:
@@ -2207,7 +2230,7 @@ if __name__ == '__main__':
     parser.add_argument(
         '--fig4-data-dir',
         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'fig4'),
-        help='figure4 data directory (required for snr-stats mode)',
+        help='full_ground_truth data directory (required for snr-stats mode)',
     )
     args = parser.parse_args()
     

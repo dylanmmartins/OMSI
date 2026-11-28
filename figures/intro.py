@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-figures/figure1.py
+figures/intro.py
 
 Fixed benchmark on simulated data.
 
@@ -23,7 +23,7 @@ from oasis.functions import deconvolve as oasis_deconv, estimate_parameters as o
 import OMSI
 from run_pnev_MCMC import run_matlab_pnevMCMC
 from simulation_helpers import generate_synthetic_data
-from stats_helpers import signed_rank, print_test_header, print_test_row
+from stats_helpers import signed_rank, print_test_header, print_test_row, print_test_footer
 from OMSI._win_perf import no_power_throttling
 
 _DEFAULT_DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'fig1')
@@ -49,6 +49,7 @@ DRIFT_TIMESCALE = 60.0
 TAU_CV          = 0.05
 BETA     = 0.5
 USE_STRICT_ACCURACY = True
+CAIMAN_WORKERS = 8  # MATLAB parfor pool size for CaImAn MCMC (0 = serial for-loop)
 
 COLORS = {
     'OMSI':      '#4C72B0',
@@ -178,11 +179,11 @@ def run_test(data_dir=_DEFAULT_DATA_DIR, run_omsi=True, run_matlab=True,
 
     if run_matlab:
 
-        print('\nRunning MATLAB...')
+        print('\nRunning MATLAB ({} parfor workers)...'.format(CAIMAN_WORKERS))
         t0 = time.time()
         trad_spikes, trad_traces, trad_probs, _, trad_tpc = run_matlab_pnevMCMC(
             noisy, fs=fs, tau=TAU, n_sweeps=500, true_spikes=true_spikes,
-            return_cell_times=True
+            return_cell_times=True, n_workers=CAIMAN_WORKERS
         )
         matlab_time = time.time() - t0
         trad_prec, trad_rec, trad_F1 = OMSI.compute_accuracy_strict(true_spikes, trad_spikes)
@@ -195,6 +196,7 @@ def run_test(data_dir=_DEFAULT_DATA_DIR, run_omsi=True, run_matlab=True,
             'tradmat_probs':     trad_probs,
             'tradmat_time':      matlab_time,
             'tradmat_times_per_cell': trad_tpc,
+            'tradmat_n_workers': CAIMAN_WORKERS,
             'tradmat_precision': trad_prec,
             'tradmat_recall':    trad_rec,
             'tradmat_F1':        trad_F1,
@@ -615,7 +617,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
                bbox_to_anchor=(0.5, 1.02), frameon=False, fontsize=7)
 
     for ext in ('png', 'svg'):
-        out = os.path.join(data_dir, f'figure1.{ext}')
+        out = os.path.join(data_dir, f'intro.{ext}')
         fig.savefig(out, bbox_inches='tight')
         print('Saved to {}.'.format(out))
     plt.close(fig)
@@ -684,7 +686,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
     fs = float(MINE_RESULTS['f'])
 
     print('\n' + '='*78)
-    print('FIGURE 1 STATISTICS')
+    print('INTRO STATISTICS')
     print('='*78)
 
     print('\n{:<14}  {:>22}  {:>22}  {:>22}  {:>22}'.format(
@@ -736,6 +738,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
     for panel, data in [('F_beta violin', fb_data), ('CosMIC violin', cosmic_data)]:
         for other in ('MATLAB', 'OASIS', 'CASCADE_GPU'):
             print_test_row(panel, 'OMSI', other, signed_rank(data['OMSI'], data[other]))
+    print_test_footer()
     print('  Total-time and time/cell bars: one wall-clock measurement per method, so they')
     print('  cannot be tested.')
 
@@ -743,7 +746,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(
-        description='Figure 1: fixed benchmark on simulated data'
+        description='Intro: fixed benchmark on simulated data'
     )
     parser.add_argument('--mode', required=True, choices=['test', 'plot', 'print'],
                         help='"test" runs inference and writes NPZ files; '

@@ -32,22 +32,22 @@ def extract_outputs(res):
     model_traces : np.ndarray
         Calcium trace, interpolated to n_frames if stored at a different length.
     all_probs : np.ndarray
-        Per-frame spike probability: fraction of posterior samples with a spike
-        in each frame.
+        Per-frame spike probability: fraction of posterior samples with at
+        least one spike in each frame, bounded in [0, 1].
     """
 
     samples = res['ss']
     n_post = np.size(samples, 0)
     n_frames = np.size(samples, 1)
 
-    # Count how often each frame got a spike across all posterior samples,
-    # then normalize by sample count to get per-frame probability.
+    # Fraction of posterior samples with at least one spike in each frame.
+    # Each sample adds at most 1 per frame, so this is P(spike), not E[count].
     prob_trace = np.zeros(n_frames)
     for st in samples:
         if len(st) > 0:
             idx = np.round(st).astype(int)
-            idx = idx[(idx >= 0) & (idx < n_frames)]
-            np.add.at(prob_trace, idx, 1)
+            idx = np.unique(idx[(idx >= 0) & (idx < n_frames)])
+            prob_trace[idx] += 1
 
     all_probs = prob_trace / max(1, n_post)
 

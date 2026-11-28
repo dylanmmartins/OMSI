@@ -99,34 +99,91 @@ try
 
     all_spikes = cell(n_cells, 1);
     all_ss = cell(n_cells, 1);
+    all_g = cell(n_cells, 1);
+    all_sn2 = cell(n_cells, 1);
     all_init = cell(n_cells, 1);
     all_probs = zeros(n_cells, n_frames);
     model_traces = zeros(n_cells, n_frames);
     cell_times = nan(n_cells, 1);
+    all_chain = cell(n_cells, 1);
+
+    % Optional inputs; absent from older input files.
+    if ~exist('save_chain', 'var'), save_chain = false; end
+    if ~exist('seeds', 'var'), seeds = []; end
+    if ~exist('has_start', 'var'), has_start = false; end
 
     set(0, 'DefaultFigureVisible', 'off');
-    fprintf('Running MCMC on %d cells...\\n', n_cells);
 
-    for i = 1:n_cells
+    % Parallel pool for parfor over cells. Started after every addpath above,
+    % so workers get the same path (patched CaImAn first, shims last).
+    n_workers = __N_WORKERS__;
+    pool_time = 0;
+    n_workers_used = 1;
+    if n_workers > 1
+        if ~license('test', 'Distrib_Computing_Toolbox')
+            error('Parallel Computing Toolbox is not licensed; parfor would run serially.');
+        end
+        t_pool = tic;
+        pool = gcp('nocreate');
+        if ~isempty(pool) && pool.NumWorkers ~= n_workers
+            delete(pool);
+            pool = [];
+        end
+        if isempty(pool)
+            pool = parpool('Processes', n_workers);
+        end
+        pool_time = toc(t_pool);
+        n_workers_used = pool.NumWorkers;
+        fprintf('Parallel pool: %d workers (%.1fs to start).\\n', n_workers_used, pool_time);
+        % cont_ca_sampler initializes with CVX; fail here rather than cell by cell
+        % if a worker cannot see it.
+        worker_cvx = fetchOutputs(parfevalOnAll(pool, @() which('cvx_begin'), 1), ...
+                                  'UniformOutput', false);
+        if any(cellfun(@isempty, worker_cvx))
+            error('cvx_begin not on the path of every worker.');
+        end
+    end
+
+    fprintf('Running MCMC on %d cells...\\n', n_cells);
+    t_loop = tic;
+
+    __LOOP_HEAD__
 
         y = double(dff(i, :))';
+        % Per-cell copy so parfor can treat it as a loop temporary.
+        pc = params;
 
         try
             if has_inits
-                params.init = inits{i};
+                pc.init = inits{i};
             elseif has_shifts
                 % CaImAn's own start (the call cont_ca_sampler makes when no
                 % init is given), with every spike moved by init_shifts(i) frames.
-                p0 = params;
+                p0 = pc;
                 p0.c = []; p0.b = []; p0.c1 = []; p0.g = []; p0.sn = []; p0.sp = [];
                 p0.bas_nonneg = 0;
                 SAM = get_initial_sample(y, p0);
                 SAM.spiketimes_ = min(max(SAM.spiketimes_ + init_shifts(i), 1e-3), n_frames);
-                params.init = SAM;
+                pc.init = SAM;
+                all_init{i} = SAM.spiketimes_;
+            elseif has_start
+                % CaImAn's own start, with its spike train replaced where
+                % start_mode(i) is 1. Hyperparameters stay CaImAn's.
+                p0 = pc;
+                p0.c = []; p0.b = []; p0.c1 = []; p0.g = []; p0.sn = []; p0.sp = [];
+                p0.bas_nonneg = 0;
+                SAM = get_initial_sample(y, p0);
+                if start_mode(i) == 1
+                    SAM.spiketimes_ = sort(start_spikes{i}(:));
+                end
+                pc.init = SAM;
                 all_init{i} = SAM.spiketimes_;
             end
+            if ~isempty(seeds) && isfinite(seeds(i))
+                rng(seeds(i), 'twister');
+            end
             t_cell = tic;
-            res = cont_ca_sampler(y, params);
+            res = cont_ca_sampler(y, pc);
             cell_times(i) = toc(t_cell);
 
             samples = res.ss;
@@ -148,6 +205,38 @@ try
             end
             if save_samples
                 all_ss{i} = samples;
+                % Time constants [rise, decay] in frames, and noise variance when
+                % the sampler draws it (absent when it is marginalized out).
+                if isfield(res, 'g'), all_g{i} = res.g; end
+                if isfield(res, 'sn2'), all_sn2{i} = res.sn2; end
+            end
+            if save_chain
+                % Per kept sweep: [ns, Am, Cb, sn2, tau_rise, tau_decay, lambda, SSE].
+                % SSE rebuilds each sample's calcium trace with make_mean_sample.
+                % It averages over samples with mean(), which collapses a single
+                % row, and reads a length-2 Cb as the marginalized sampler -- so
+                % each sample goes in three times.
+                nk = length(res.ns);
+                ch = nan(nk, 8);
+                ch(:, 1) = res.ns(:);
+                ch(:, 2) = res.Am(:);
+                if length(res.Cb) == nk, ch(:, 3) = res.Cb(:); end
+                if isfield(res, 'sn2'), ch(:, 4) = res.sn2(:); end
+                if isfield(res, 'g'), ch(:, 5:6) = res.g; end
+                ch(:, 7) = res.ld(:);
+                ok = ~isnan(y);
+                one = res;
+                for k = 1:nk
+                    kk = [k k k];
+                    one.ns = res.ns(kk); one.ss = res.ss(kk); one.Am = res.Am(kk);
+                    if length(res.Cb) == nk
+                        one.Cb = res.Cb(kk); one.Cin = res.Cin(kk, :);
+                    end
+                    if isfield(res, 'g'), one.g = res.g(kk, :); end
+                    c = make_mean_sample(one, y);
+                    ch(k, 8) = sum((y(ok) - c(ok)').^2);
+                end
+                all_chain{i} = ch;
             end
 
             temp_trace = make_mean_sample(res, y);
@@ -157,12 +246,22 @@ try
             fprintf('Error on cell %d: %s\\n', i, ME.message);
         end
     end
+    loop_time = toc(t_loop);
+    if n_workers > 1
+        delete(pool);
+    end
 
     if save_samples
-        save('__OUTPUT_MAT__', 'all_spikes', 'all_probs', 'model_traces', 'all_ss', 'all_init', 'cell_times');
+        save('__OUTPUT_MAT__', 'all_spikes', 'all_probs', 'model_traces', 'all_ss', 'all_init', ...
+             'all_g', 'all_sn2', 'cell_times', 'pool_time', 'loop_time', 'n_workers_used');
     else
-        save('__OUTPUT_MAT__', 'all_spikes', 'all_probs', 'model_traces', 'cell_times');
+        save('__OUTPUT_MAT__', 'all_spikes', 'all_probs', 'model_traces', 'cell_times', ...
+             'pool_time', 'loop_time', 'n_workers_used');
     end
+    if save_chain
+        save('__OUTPUT_MAT__', 'all_chain', 'all_init', 'cell_times', '-append');
+    end
+    save('__OUTPUT_MAT__', 'loop_time', 'cell_times', 'n_workers', '-append');
     exit(0);
 
 catch ME
@@ -173,7 +272,6 @@ end
 
 
 def _release_sort_key(path):
-
     match = re.search(r'R(\d{4})([ab])', path)
     if not match:
         return (0, '')
@@ -181,7 +279,6 @@ def _release_sort_key(path):
 
 
 def find_matlab(explicit=None):
-
     if explicit and os.path.exists(explicit):
         return explicit
 
@@ -219,8 +316,30 @@ def find_matlab(explicit=None):
     return found[0]
 
 
-def find_toolbox(env_var, folder_name, extra_candidates=()):
+def _has_parallel_toolbox(exe):
 
+    root = os.path.dirname(os.path.dirname(os.path.abspath(exe)))
+    return os.path.isdir(os.path.join(root, 'toolbox', 'parallel'))
+
+
+def find_matlab_with_pct(explicit=None):
+
+    exe = find_matlab(explicit)
+    if exe is None or explicit or _has_parallel_toolbox(exe):
+        return exe
+    candidates = glob.glob(r'C:\Program Files\MATLAB\R*\bin\matlab.exe') + \
+                 glob.glob('/usr/local/MATLAB/R*/bin/matlab') + \
+                 glob.glob('/Applications/MATLAB_R*.app/bin/matlab')
+    candidates = sorted((c for c in candidates if _has_parallel_toolbox(c)),
+                        key=_release_sort_key, reverse=True)
+    if candidates:
+        print('{} has no Parallel Computing Toolbox; using {} instead.'.format(exe, candidates[0]))
+        return candidates[0]
+    print('Warning: no MATLAB with the Parallel Computing Toolbox found; using {}.'.format(exe))
+    return exe
+
+
+def find_toolbox(env_var, folder_name, extra_candidates=()):
     from_env = os.environ.get(env_var, '').strip()
     if from_env and os.path.isdir(from_env):
         return os.path.abspath(from_env)
@@ -255,7 +374,6 @@ def find_toolbox(env_var, folder_name, extra_candidates=()):
 
 
 def _matlab_invocations(script_stem, exe=None):
-
     batch = ['-batch', script_stem]
 
     match = re.search(r'R(\d{4})([ab])', exe or '')
@@ -399,7 +517,6 @@ end
 
 
 def _write_shims(shim_dir):
-
     os.makedirs(shim_dir, exist_ok=True)
     for name, body in _SHIMS.items():
         path = os.path.join(shim_dir, name + '.m')
@@ -409,8 +526,7 @@ def _write_shims(shim_dir):
 
 
 def _write_wrapper(path, work_dir, input_mat, output_mat, cvx_root, caiman_root,
-                   shim_dir, fix_root=''):
-
+                   shim_dir, fix_root='', n_workers=1):
     def _posix(p):
         return p.replace('\\', '/').replace("'", "''")
 
@@ -422,6 +538,11 @@ def _write_wrapper(path, work_dir, input_mat, output_mat, cvx_root, caiman_root,
     code = code.replace('__CAIMAN_ROOT__', _posix(caiman_root))
     code = code.replace('__SHIM_DIR__',    _posix(shim_dir))
     code = code.replace('__FIX_ROOT__',    _posix(fix_root))
+    n_workers = max(1, int(n_workers or 1))
+    code = code.replace('__N_WORKERS__',   str(n_workers))
+    code = code.replace('__LOOP_HEAD__',
+                        'parfor (i = 1:n_cells, n_workers)' if n_workers > 1
+                        else 'for i = 1:n_cells')
 
     with open(path, 'w') as fh:
         fh.write(code)
@@ -432,7 +553,6 @@ _RISE_FIX_LINE = 'logC_ = -norm(E*(Y(:)-A_*Gs_-b_-C_in*ge))^2;'
 
 
 def _write_rise_fix(caiman_root, out_dir):
-
     hits = glob.glob(os.path.join(caiman_root, '**', 'cont_ca_sampler.m'), recursive=True)
     if len(hits) != 1:
         raise FileNotFoundError('Expected one cont_ca_sampler.m under {}, found {}.'.format(
@@ -497,11 +617,45 @@ def _init_cells(inits, n_cells):
     return arr
 
 
+def _start_cells(start_spikes, n_cells):
+    arr = np.empty((n_cells, 1), dtype=object)
+    for i in range(n_cells):
+        s = None if start_spikes is None else start_spikes[i]
+        arr[i, 0] = (np.zeros((0, 1)) if s is None or len(s) == 0
+                     else np.asarray(s, dtype=np.float64).reshape(-1, 1))
+    return arr
+
+
+def _read_chains(res, n_cells):
+    out = []
+    times = np.asarray(res.get('cell_times', np.full(n_cells, np.nan)), dtype=float).ravel()
+    for i in range(n_cells):
+        ch = res['all_chain'][i][0]
+        if ch.size == 0:
+            out.append(None)
+            continue
+        ch = np.asarray(ch, dtype=np.float64)
+        out.append({
+            'ns': ch[:, 0], 'Am': ch[:, 1], 'Cb': ch[:, 2], 'sn2': ch[:, 3],
+            'tau': ch[:, 4:6], 'lam': ch[:, 6], 'sse': ch[:, 7],
+            'time': float(times[i]),
+            'init': np.asarray(res['all_init'][i][0], dtype=np.float64).ravel(),
+        })
+    return out
+
+
 def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
                         sparsity_scale=0.001, work_dir=None, matlab_exe=None,
                         verbose=True, return_samples=False, inits=None, burn_in=None,
                         init_shifts=None, fix_rise_bug=False, init_thr=None,
+                        return_params=False, seeds=None, start_spikes=None,
+                        return_chain=False, n_workers=1, return_timing=False,
                         return_cell_times=False):
+    # n_workers > 1 runs cells in a MATLAB parfor pool of that many workers
+    # (needs the Parallel Computing Toolbox); 0 or 1 keeps the serial for-loop.
+
+    if return_timing and (return_samples or return_chain):
+        raise ValueError('return_timing only works with the default return.')
 
     if dff.ndim == 1:
         dff = dff[np.newaxis, :]
@@ -518,6 +672,8 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
     wrapper_script = os.path.join(work_dir, script_stem + '.m')
 
     def _empty():
+        if return_chain:
+            return [None] * n_cells
         out = ([np.array([]) for _ in range(n_cells)],
                np.zeros_like(dff), np.zeros_like(dff), np.zeros(n_cells))
         if not return_samples:
@@ -525,9 +681,11 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
         out = out + ([[] for _ in range(n_cells)],)
         if init_shifts is not None and inits is None:
             out = out + ([np.array([]) for _ in range(n_cells)],)
+        if return_params:
+            out = out + ([{} for _ in range(n_cells)],)
         return out
 
-    exe = find_matlab(matlab_exe)
+    exe = find_matlab_with_pct(matlab_exe) if n_workers > 1 else find_matlab(matlab_exe)
     if exe is None:
         print('MATLAB not found. Put it on PATH or set {}.'.format(_MATLAB_ENV))
         return _empty()
@@ -559,6 +717,13 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
         'init_shifts': np.zeros(n_cells) if init_shifts is None
                        else np.asarray(init_shifts, dtype=np.float64).ravel(),
         'inits': _init_cells(inits, n_cells),
+        'save_chain': bool(return_chain),
+        'seeds': np.full(n_cells, np.nan) if seeds is None
+                 else np.asarray(seeds, dtype=np.float64).ravel(),
+        'has_start': start_spikes is not None and inits is None and init_shifts is None,
+        'start_mode': np.zeros(n_cells) if start_spikes is None
+                      else np.array([0.0 if s is None else 1.0 for s in start_spikes]),
+        'start_spikes': _start_cells(start_spikes, n_cells),
     })
 
     shim_dir = _write_shims(os.path.join(tempfile.gettempdir(),
@@ -579,13 +744,14 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
             _write_init_thr(caiman_root, fix_root, init_thr)
 
     _write_wrapper(wrapper_script, work_dir, input_mat, output_mat,
-                   cvx_root, caiman_root, shim_dir, fix_root)
+                   cvx_root, caiman_root, shim_dir, fix_root, n_workers)
 
     if os.path.exists(output_mat):
         os.remove(output_mat)
 
     if verbose:
-        print('Calling MATLAB subprocess (sweeps={})...'.format(n_sweeps_val))
+        print('Calling MATLAB subprocess (sweeps={}, {})...'.format(
+            n_sweeps_val, 'parfor, {} workers'.format(n_workers) if n_workers > 1 else 'serial'))
     t0 = time.time()
 
     ran = False
@@ -620,6 +786,12 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
         return _empty()
 
     res = scipy.io.loadmat(output_mat)
+    if verbose and n_workers > 1 and 'loop_time' in res:
+        print('  parfor: {} workers, pool start-up {:.1f}s, loop {:.1f}s'.format(
+            int(np.ravel(res['n_workers_used'])[0]), float(np.ravel(res['pool_time'])[0]),
+            float(np.ravel(res['loop_time'])[0])))
+    if return_chain:
+        return _read_chains(res, n_cells)
 
     all_spikes_raw = res['all_spikes']
     all_probs = res['all_probs']
@@ -638,6 +810,15 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
 
     sweeps_per_cell = np.full(n_cells, n_sweeps_val, dtype=np.int32)
 
+    if return_timing:
+        timing = {
+            'loop_time': float(np.ravel(res['loop_time'])[0]) if 'loop_time' in res else np.nan,
+            'cell_times': (np.asarray(res['cell_times'], dtype=float).ravel()
+                           if 'cell_times' in res else np.full(n_cells, np.nan)),
+            'n_workers': max(1, int(n_workers or 1)),
+        }
+        return final_spikes, model_traces, all_probs, sweeps_per_cell, timing
+
     if not return_samples:
         if return_cell_times:
             cell_times = (np.asarray(res['cell_times'], dtype=float).ravel()
@@ -651,6 +832,21 @@ def run_matlab_pnevMCMC(dff, fs=30.0, tau=0.5, n_sweeps=1000, true_spikes=None,
             if 'all_ss' in res and res['all_ss'][i][0].size > 0 else []
         samples.append([np.asarray(st, dtype=np.float64).ravel() - 1.0
                         for st in cell_ss])
+    if return_params:
+        params_out = []
+        for i in range(n_cells):
+            cp = {}
+            for key, name in (('all_g', 'g'), ('all_sn2', 'sn2')):
+                if key in res and res[key][i][0].size > 0:
+                    cp[name] = np.asarray(res[key][i][0], dtype=np.float64)
+            params_out.append(cp)
+        if init_shifts is None or inits is not None:
+            return final_spikes, model_traces, all_probs, sweeps_per_cell, samples, params_out
+        init_spikes = [np.asarray(res['all_init'][i][0], dtype=np.float64).ravel() - 1.0
+                       for i in range(n_cells)]
+        return (final_spikes, model_traces, all_probs, sweeps_per_cell, samples, init_spikes,
+                params_out)
+
     if init_shifts is None or inits is not None:
         return final_spikes, model_traces, all_probs, sweeps_per_cell, samples
 

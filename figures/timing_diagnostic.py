@@ -2,7 +2,7 @@
 """
 figures/timing_diagnostic.py
 
-Spike-timing-error diagnostic for the figure 1 fixed benchmark.
+Spike-timing-error diagnostic for the intro.py fixed benchmark.
 
 DMM, July 2026
 """
@@ -44,7 +44,7 @@ BIN_MS    = 5.0
 def _load_method_spikes(data_dir, npz_name, spike_key):
     path = os.path.join(data_dir, npz_name)
     if not os.path.exists(path):
-        raise FileNotFoundError(f'{path} not found. Run figure1.py --mode test first.')
+        raise FileNotFoundError(f'{path} not found. Run intro.py --mode test first.')
     d = np.load(path, allow_pickle=True)
     true_spikes = list(d['true_spikes'])
     pred_spikes = list(d[spike_key])
@@ -121,7 +121,7 @@ if __name__ == '__main__':
         description='Diagnostic: timing offset of inferred spikes relative to nearest ground-truth spike.'
     )
     parser.add_argument('--data-dir', default=_DEFAULT_DATA_DIR,
-                        help='Directory containing figure 1 NPZ result files')
+                        help='Directory containing intro.py NPZ result files')
     parser.add_argument('--out-dir', default=None,
                         help='Directory to save the figure (defaults to --data-dir)')
     parser.add_argument('--window-ms', type=float, default=WINDOW_MS,

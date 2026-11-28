@@ -8,6 +8,8 @@ Functions
 ---------
 _compute_otsu_threshold
     Scans every split point and picks the threshold maximizing between-class variance.
+prob_from_samples
+    Per-frame spike probability: fraction of samples with at least one spike in each frame.
 spikes_from_samples
     Per-frame spike probability and called spike times from posterior samples.
 _process_cell
@@ -109,6 +111,37 @@ def _compute_otsu_threshold(data):
     return threshold
 
 
+def prob_from_samples(ss, n_frames):
+    """Per-frame spike probability from posterior samples.
+
+    Each sample adds at most 1 to a frame, even when it puts two or more spikes
+    in that frame (a burst). The result is P(spike in frame), bounded in [0, 1],
+    not the expected spike count per frame.
+
+    Parameters
+    ----------
+    ss : list of np.ndarray
+        Posterior spike time samples, in the sampler's 1-based frame units.
+    n_frames : int
+        Number of frames in the recording.
+
+    Returns
+    -------
+    prob_trace : np.ndarray
+        Fraction of samples with at least one spike in each frame, shape (n_frames,).
+    """
+
+    # Sampler times are 1-based: a spike at t = 101.7 belongs to 0-based frame 100.
+    prob_trace = np.zeros(n_frames, dtype=np.float32)
+    for sp_times in ss:
+        if len(sp_times) > 0:
+            idx = np.floor(np.asarray(sp_times, dtype=np.float64) - 1.0).astype(int)
+            idx = np.unique(np.clip(idx, 0, n_frames - 1))
+            prob_trace[idx] += 1
+    prob_trace /= max(1, len(ss))
+    return prob_trace
+
+
 def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
     """Per-frame spike probability and called spike times from posterior samples.
 
@@ -129,7 +162,8 @@ def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
     Returns
     -------
     prob_trace : np.ndarray
-        Fraction of samples with a spike in each frame, shape (n_frames,).
+        Fraction of samples with at least one spike in each frame, shape
+        (n_frames,). Bounded in [0, 1]; see prob_from_samples.
     spikes_sec : np.ndarray
         Called spike times in seconds.
     """
@@ -139,14 +173,9 @@ def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
     # clock, and a spike at t = 101.7 belongs to frame 100.
     ss = [np.asarray(sp, dtype=np.float64) - 1.0 for sp in ss]
 
-    # Count how often each frame had a spike across all posterior samples,
-    # then normalize by sample count to get per-frame spike probability.
-    prob_trace  = np.zeros(n_frames, dtype=np.float32)
-    for sp_times in ss:
-        if len(sp_times) > 0:
-            idx = np.clip(np.floor(sp_times).astype(int), 0, n_frames - 1)
-            np.add.at(prob_trace, idx, 1)
-    prob_trace /= max(1, len(ss))
+    # Fraction of samples with at least one spike in each frame. Times are
+    # already shifted to 0-based above, so add the 1 back for prob_from_samples.
+    prob_trace = prob_from_samples([sp + 1.0 for sp in ss], n_frames)
 
     lag_frames = lag_s * fs
 
@@ -163,7 +192,9 @@ def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
     elif spike_method == 'map' and len(ss) > 0:
         # MAP spike calling: select the single posterior sample whose spike
         # times best agree with the full posterior consensus.
-        expected_n  = float(np.sum(prob_trace))
+        # Posterior mean spike count. prob_trace sums to the expected number
+        # of active frames, which undercounts multi-spike frames.
+        expected_n  = float(np.mean([len(sp) for sp in ss]))
         best_i      = 0
         best_score  = -np.inf
         for i, sp_times in enumerate(ss):

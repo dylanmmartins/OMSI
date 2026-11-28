@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-figures/figureS1.py
+figures/thresh.py
 
 Threshold sensitivity analysis for OASIS and CASCADE spike detectors across a synthetic dataset.
 
@@ -293,7 +293,7 @@ def plot_figure(data_dir='.'):
                         color='k', fontsize=7, fontweight='bold')
 
     for ext in ('png', 'svg'):
-        out = os.path.join(data_dir, f'figureS1.{ext}')
+        out = os.path.join(data_dir, f'thresh.{ext}')
         fig.savefig(out, bbox_inches='tight')
         print('Saved {}.'.format(out))
     plt.close(fig)
@@ -316,7 +316,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
         rows.append(('CASCADE', 'cascade', cascade_thresholds, CASCADE_REPORT_THRESHOLD))
 
     print('\n' + '='*72)
-    print('FIGURE S1 STATISTICS -- maximum performance vs detection threshold')
+    print('THRESH STATISTICS -- maximum performance vs detection threshold')
     print('='*72)
 
     for method, prefix, thresholds, report_thresh in rows:
@@ -340,7 +340,7 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
 if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(
-        description='Figure S1: threshold sensitivity for OASIS and CASCADE'
+        description='Thresh: threshold sensitivity for OASIS and CASCADE'
     )
     parser.add_argument('--mode', required=True, choices=['test', 'plot', 'print'],
                         help='"test" runs inference and writes results; '

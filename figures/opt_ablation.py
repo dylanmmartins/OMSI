@@ -86,7 +86,7 @@ def _make_population(data_dir, n_cells):
         print('Existing population has {} cells, not {}; regenerating.'.format(
             len(pop['noisy']), n_cells))
 
-    import figure1 as f1
+    import intro as f1
     from simulation_helpers import generate_synthetic_data
 
     np.random.seed(_POP_SEED)
@@ -174,7 +174,7 @@ def _run_condition(key, data_dir, n_cells):
 
 def _scores(true_spikes, spikes, fs):
     import OMSI.helpers as helpers
-    import figure1 as f1
+    import intro as f1
     prec, rec, _ = helpers.compute_accuracy_window(true_spikes, spikes)
     return f1._fbeta(prec, rec), helpers.compute_cosmic(true_spikes, spikes, fs)
 
@@ -197,11 +197,24 @@ def _load_results(data_dir):
     return results
 
 
+def _ablation_tests(results):
+    # Every condition vs full, on both metrics, Holm-corrected as one family so the
+    # table and the figure stars agree.
+    from stats_helpers import signed_rank, adjust
+
+    ref = results['full']
+    tests = {(k, m): signed_rank(ref[m], results[k][m])
+             for k in CONDITIONS if k != 'full' and k in results for m in ('fb', 'cos')}
+    adjust(list(tests.values()))
+    return tests
+
+
 def _summarize(data_dir):
-    from stats_helpers import signed_rank, fmt_test
+    from stats_helpers import fmt_test
 
     results = _load_results(data_dir)
     ref = results['full']
+    tests = _ablation_tests(results)
 
     rows = []
     for key, (label, _, _) in CONDITIONS.items():
@@ -219,8 +232,8 @@ def _summarize(data_dir):
             'samples_per_cell':   float(np.nanmedian(r['n_sweeps'])),
             'fbeta':              float(np.nanmedian(r['fb'])),
             'cosmic':             float(np.nanmedian(r['cos'])),
-            'fbeta_p':            '' if key == 'full' else fmt_test(signed_rank(ref['fb'], r['fb'])),
-            'cosmic_p':           '' if key == 'full' else fmt_test(signed_rank(ref['cos'], r['cos'])),
+            'fbeta_p':            '' if key == 'full' else fmt_test(tests[(key, 'fb')]),
+            'cosmic_p':           '' if key == 'full' else fmt_test(tests[(key, 'cos')]),
             'note':               '',
         })
     for label, reason in NOT_ABLATED:
@@ -248,7 +261,8 @@ def _print_table(rows, data_dir):
           'inside each cell\'s sampler (for CaImAn, measured in MATLAB). Posterior samples: '
           'sweeps kept after burn-in (OMSI does not report its burn-in length).\n'
           'Ratios above 1 mean the ablated version is slower. p-values: two-sided '
-          'Wilcoxon signed-rank, paired by cell, uncorrected.')
+          'Wilcoxon signed-rank, paired by cell, Holm-corrected across all conditions '
+          'and both metrics.')
     with open(os.path.join(data_dir, 'opt_ablation_table.md'), 'w', encoding='utf-8') as f:
         f.write(md + '\n')
     with open(os.path.join(data_dir, 'opt_ablation_table.csv'), 'w', newline='', encoding='utf-8') as f:
@@ -261,10 +275,11 @@ def _print_table(rows, data_dir):
 
 def _plot_figure(data_dir):
     from matplotlib.markers import MarkerStyle
-    from stats_helpers import signed_rank, _stars
+    from stats_helpers import _stars
 
     results = _load_results(data_dir)
     ref = results['full']
+    tests = _ablation_tests(results)
     keys = [k for k in CONDITIONS if k not in ('full', 'caiman') and k in results]
     if not keys:
         print('No ablation conditions saved yet; no figure made.')
@@ -324,7 +339,7 @@ def _plot_figure(data_dir):
         for yi, k in zip(y, keys):
             if k in no_violin:
                 continue
-            stars = _stars(signed_rank(results[k][key], ref[key])['p'])
+            stars = _stars(tests[(k, key)]['p_adj'])
             if stars and stars != 'n.s.':
                 ax.text(lim * 0.98, yi, stars, ha='right', va='center', fontsize=6)
         ax.set_xlabel(label)

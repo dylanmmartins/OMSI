@@ -33,6 +33,8 @@ cont_ca_sampler
 DMM, Feb 2026
 """
 
+import math
+
 import numpy as np
 import numba as nb
 from numba import typed, types
@@ -60,6 +62,55 @@ def _compute_ge(gr_max, T):
     for i in range(1, T):
         ge[i] = ge[i - 1] * gr_max
     return ge
+
+
+# Draws allowed when proposing a time constant inside its bounds. If all land
+# outside, the move is skipped (chain stays put).
+N_TAU_TRY = 100
+
+
+@nb.njit(cache=True)
+def _log_cz(x, s, lo, hi, n_try):
+    """log of c(x) / Z(x) for the bounded random-walk proposal on a time constant.
+
+    The proposal draws N(x, s^2) up to n_try times and keeps the first draw in
+    [lo, hi]. For a kept value x', q(x' | x) = phi_s(x' - x) * c(x) / Z(x), where
+    Z(x) is the N(x, s^2) mass inside [lo, hi] and c(x) = 1 - (1 - Z(x))^n_try is
+    the chance that some draw lands inside. phi_s is symmetric, so the Hastings
+    ratio q(x | x') / q(x' | x) is exp(_log_cz(x') - _log_cz(x)).
+    """
+
+    r2 = math.sqrt(2.0)
+    Z = 0.5 * (math.erfc(-(hi - x) / (s * r2)) - math.erfc(-(lo - x) / (s * r2)))
+    if Z < 1e-300:
+        # c(x) / Z(x) -> n_try as Z -> 0.
+        return math.log(n_try)
+    if Z >= 1.0:
+        return 0.0
+    c = -math.expm1(n_try * math.log1p(-Z))
+    return math.log(c) - math.log(Z)
+
+
+@nb.njit(cache=True)
+def _propose_tau(x, s, lo, hi, n_try):
+    """Bounded random-walk proposal. Returns (value, moved, log Hastings ratio).
+
+    Draws N(x, s^2) until a value lands in [lo, hi], up to n_try times. If none
+    does, or the bounds are empty, returns (x, False, 0.0) and the move is skipped.
+    If x itself is outside the bounds (possible only at initialization), the
+    reverse move is impossible and the target density at x is zero under the
+    uniform prior, so the log ratio is +inf and the move is always accepted.
+    """
+
+    if not (hi >= lo) or s <= 0.0:
+        return x, False, 0.0
+    for _ in range(n_try):
+        cand = x + s * np.random.randn()
+        if lo <= cand <= hi:
+            if x < lo or x > hi:
+                return cand, True, np.inf
+            return cand, True, _log_cz(cand, s, lo, hi, n_try) - _log_cz(x, s, lo, hi, n_try)
+    return x, False, 0.0
 
 
 @nb.njit(cache=True, fastmath=True)
@@ -347,7 +398,7 @@ def _mcmc_kernel_nb(
     burn_tol, conv_tol, check_every, win,
     Ns,
     t_arr,
-    con_lam,
+    con_lam, lam_a0, lam_b0,
     seed,
     record_sse,
 ):
@@ -401,7 +452,12 @@ def _mcmc_kernel_nb(
     t_arr : ndarray
         Time index array for kernel updates.
     con_lam : int
-        If 1, fix firing rate at initial value.
+        If 1, fix firing rate at initial value. If 0, draw it each sweep from
+        its conjugate Gamma conditional (see lam_a0, lam_b0).
+    lam_a0, lam_b0 : float
+        Shape and rate of the Gamma hyperprior on the firing rate lam_ (used
+        only when con_lam is 0). The spike train's Poisson-process rate is
+        lam_ * lam_scale, so lam_ | n ~ Gamma(lam_a0 + n, lam_b0 + lam_scale * T * dt).
     seed : int
         Seed for numba's RNG. Negative leaves RNG state alone.
     record_sse : int
@@ -510,9 +566,12 @@ def _mcmc_kernel_nb(
 
         spiketimes = spiketimes_buf[:n_spikes_out].copy()
 
-        # More than half frames spiking indicates divergence. Clear train
-        # and raise amplitude floor.
-        if len(spiketimes) > T * 0.5:
+        # More than half frames spiking indicates divergence. During burn-in
+        # only, clear the train and raise the amplitude floor. This is not an
+        # MCMC move, so it is never applied to sweeps that are kept as samples.
+        in_burn = (not burn_in_done) if auto_stop else (i < B)
+        reset = in_burn and len(spiketimes) > T * 0.5
+        if reset:
             spiketimes = np.empty(0, dtype=np.float64)
             A_ = max(A_, A_lb * 2.0)
 
@@ -523,8 +582,12 @@ def _mcmc_kernel_nb(
         spiketimes_ = spiketimes
 
         # Recover normalized calcium shape Gs. Gs_buf becomes
-        # the design matrix column for the regression below.
-        if A_ > 1e-9:
+        # the design matrix column for the regression below. After a reset
+        # the train is empty, so its calcium is zero -- new_calcium still
+        # holds the cleared spikes and must not be used.
+        if reset:
+            Gs_buf.fill(0.0)
+        elif A_ > 1e-9:
             for _k in range(T):
                 Gs_buf[_k] = np.float32(new_calcium[_k] / A_)
         else:
@@ -535,7 +598,13 @@ def _mcmc_kernel_nb(
         nsp    = len(spiketimes_)
         ns[i]  = nsp
         if not con_lam:
-            lam_   = max(nsp / (T * dt), 0.01)
+            # Conjugate Gamma-Poisson update. The spike prior is a Poisson
+            # process with rate lam_ * lam_scale over T * dt frames, so with a
+            # Gamma(lam_a0, lam_b0) hyperprior on lam_ the full conditional is
+            # Gamma(lam_a0 + n, lam_b0 + lam_scale * T * dt). This is an exact
+            # Gibbs step, so it leaves the joint posterior invariant.
+            lam_ = np.random.gamma(lam_a0 + nsp,
+                                   1.0 / (lam_b0 + lam_scale * T * dt))
         lam[i] = lam_
 
 
@@ -606,20 +675,30 @@ def _mcmc_kernel_nb(
         # Metropolis updates for time constants, every gam_step iterations.
         if gam_flag and (i - B) % gam_step == 0:
 
+            # Re-bin the current spike train so s_1_buf, s_2_buf and Gs_buf all
+            # describe the spikes as they stand after this sweep's spike moves.
+            # The proposals below build their calcium from these buffers.
+            _bin_spikes_and_Gs(
+                spiketimes_, T,
+                float(tau[0]), float(tau[1]),
+                float(np.min(gr)), float(np.max(gr)),
+                float(diff_gr), dt, p,
+                s_1_buf, s_2_buf, G1sp_buf, G2sp_buf, Gs_buf,
+            )
             logC = _logC_nb(Y, Gs_buf, ge, A_, b_, C_in, isanY)
 
             # Propose new rise time constant tau[0], constrained below tau[1].
+            # Uniform prior on the bounded region; the bounded proposal is not
+            # symmetric, so the acceptance ratio includes its Hastings term.
+            moved = False
+            log_h = 0.0
+            tau_r_new = tau[0]
             if p >= 2:
+                tau_r_new, moved, log_h = _propose_tau(
+                    tau[0], tau1_std, max(tau_min, 0.1), tau[1] - 0.1, N_TAU_TRY)
+            if moved:
                 tau_  = tau.copy()
-                lc = 0
-                tau_temp = tau_[0] + tau1_std * np.random.randn()
-                while tau_temp > (tau[1] - 0.1) or tau_temp < max(tau_min, 0.1):
-                    tau_temp = tau_[0] + tau1_std * np.random.randn()
-                    lc += 1
-                    if lc > 100:
-                        tau_temp = tau_[0]
-                        break
-                tau_[0] = tau_temp
+                tau_[0] = tau_r_new
                 gr_ = np.exp(-dt / tau_)
 
                 s_1_tmp  = np.zeros(T, dtype=np.float32)
@@ -634,10 +713,9 @@ def _mcmc_kernel_nb(
                     Gs_tmp[_k] = (-G1sp_tmp[_k] + G2sp_tmp[_k]) / d_gr_
 
                 logC_ = _logC_nb(Y, Gs_tmp, ge, A_, b_, C_in, isanY)
-                ratio = 1.1 if logC_ > logC \
-                        else np.exp((logC_ - logC) / (2.0 * sg ** 2))
+                log_r = (logC_ - logC) / (2.0 * sg ** 2) + log_h
 
-                if np.random.rand() < ratio:
+                if np.log(np.random.rand()) < log_r:
                     tau     = tau_
                     gr      = gr_
                     diff_gr = d_gr_
@@ -647,42 +725,38 @@ def _mcmc_kernel_nb(
 
 
             # Propose new decay time constant tau[1], constrained above tau[0].
-            tau_  = tau.copy()
-            lc = 0
-            tau_temp = tau_[1] + tau2_std * np.random.randn()
-            while tau_temp > tau_max or tau_temp < max(tau_[0] + 0.1, tau_min_decay):
-                tau_temp = tau_[1] + tau2_std * np.random.randn()
-                lc += 1
-                if lc > 100:
-                    tau_temp = tau_[1]
-                    break
-            tau_[1] = tau_temp
-            gr_      = np.exp(-dt / tau_)
-            ge_new   = _compute_ge(float(np.max(gr_)), T)
-            d_gr_    = float(gr_[1] - gr_[0])
+            # With p == 1, tau[0] is inf, so the region is empty and the move
+            # is skipped (as before).
+            tau_d_new, moved, log_h = _propose_tau(
+                tau[1], tau2_std, max(tau[0] + 0.1, tau_min_decay), tau_max, N_TAU_TRY)
+            if moved:
+                tau_  = tau.copy()
+                tau_[1] = tau_d_new
+                gr_      = np.exp(-dt / tau_)
+                ge_new   = _compute_ge(float(np.max(gr_)), T)
+                d_gr_    = float(gr_[1] - gr_[0])
 
-            s_2_tmp  = np.zeros(T, dtype=np.float32)
-            G1sp_d   = np.zeros(T, dtype=np.float32)
-            G2sp_tmp = np.zeros(T, dtype=np.float32)
-            _bin_s2(spiketimes_, T, float(tau_[1]), dt, s_2_tmp)
-            if p > 1:
-                _iir_filter(s_1_buf, float(np.min(gr_)), G1sp_d)
-            _iir_filter(s_2_tmp, float(np.max(gr_)), G2sp_tmp)
-            Gs_tmp = np.empty(T, dtype=np.float32)
-            for _k in range(T):
-                Gs_tmp[_k] = (-G1sp_d[_k] + G2sp_tmp[_k]) / d_gr_
+                s_2_tmp  = np.zeros(T, dtype=np.float32)
+                G1sp_d   = np.zeros(T, dtype=np.float32)
+                G2sp_tmp = np.zeros(T, dtype=np.float32)
+                _bin_s2(spiketimes_, T, float(tau_[1]), dt, s_2_tmp)
+                if p > 1:
+                    _iir_filter(s_1_buf, float(np.min(gr_)), G1sp_d)
+                _iir_filter(s_2_tmp, float(np.max(gr_)), G2sp_tmp)
+                Gs_tmp = np.empty(T, dtype=np.float32)
+                for _k in range(T):
+                    Gs_tmp[_k] = (-G1sp_d[_k] + G2sp_tmp[_k]) / d_gr_
 
-            logC_ = _logC_nb(Y, Gs_tmp, ge_new, A_, b_, C_in, isanY)
-            ratio = 1.1 if logC_ > logC \
-                    else np.exp((logC_ - logC) / (2.0 * sg ** 2))
+                logC_ = _logC_nb(Y, Gs_tmp, ge_new, A_, b_, C_in, isanY)
+                log_r = (logC_ - logC) / (2.0 * sg ** 2) + log_h
 
-            if np.random.rand() < ratio:
-                tau     = tau_
-                ge      = ge_new
-                gr      = gr_
-                diff_gr = d_gr_
-                Gs_buf[:]  = Gs_tmp
-                s_2_buf[:] = s_2_tmp
+                if np.log(np.random.rand()) < log_r:
+                    tau     = tau_
+                    ge      = ge_new
+                    gr      = gr_
+                    diff_gr = d_gr_
+                    Gs_buf[:]  = Gs_tmp
+                    s_2_buf[:] = s_2_tmp
 
             ef_h, ef_d, ef_nh, ef_nd, _ = _build_ef_nb(
                 tau, diff_gr, t_arr, T, p, prec,
@@ -772,6 +846,7 @@ def cont_ca_sampler(Y, params=None):
         'TauStd': [0.2, 2],
         'prec': 1e-2,
         'con_lam': True,
+        'lam_a0': 1.0, 'lam_b0': None,
         'print_flag': 0,
         'lam_pr': [0.1, 1.0],
         'auto_stop': True,
@@ -825,6 +900,13 @@ def cont_ca_sampler(Y, params=None):
     prec = float(params['prec'])
     lam_scale = float(params['lam_scale'])
     con_lam = int(bool(params['con_lam']))
+    # Gamma hyperprior on the firing rate, used when con_lam is off. Default
+    # rate lam_b0 = T * dt makes the conditional mean of lam_ about n / T, the
+    # same level the old plug-in estimate gave.
+    lam_a0 = float(params['lam_a0'])
+    lam_b0 = float(T * dt if params['lam_b0'] is None else params['lam_b0'])
+    if lam_a0 <= 0 or lam_b0 <= 0:
+        raise ValueError('lam_a0 and lam_b0 must be positive.')
     Ns = 15
 
     if params['g'] is None:
@@ -854,8 +936,9 @@ def cont_ca_sampler(Y, params=None):
 
     # Fast-indicator / close-pole case: poles within 0.15 and decay under 40 frames
     # (e.g. GCaMP8 at >=100 Hz). AR(2) kernel degenerates when rise is sub-frame.
-    # Switch to AR(1) at full frame rate -- always well-conditioned. Let firing rate
-    # re-estimate each sweep so chain recovers from inflated NNLS count.
+    # Switch to AR(1) at full frame rate -- always well-conditioned. Sample the firing
+    # rate each sweep (Gamma-Poisson Gibbs step) so the chain recovers from an
+    # inflated NNLS count.
     if p > 1 and len(gr) == 2:
         gr_decay_est = float(np.max(gr))
         gr_rise_est  = float(np.min(gr))
@@ -988,7 +1071,7 @@ def cont_ca_sampler(Y, params=None):
         burn_tol, conv_tol, check_every, win,
         Ns,
         t_arr,
-        con_lam,
+        con_lam, lam_a0, lam_b0,
         seed,
         int(return_full),
     )
