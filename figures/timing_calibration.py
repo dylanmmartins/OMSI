@@ -1831,6 +1831,10 @@ if __name__ == '__main__':
                         help='Recording duration in seconds (framerate)')
     parser.add_argument('--no-matlab', action='store_true', help='Skip CaImAn')
     parser.add_argument('--no-cascade', action='store_true', help='Skip CASCADE')
+    parser.add_argument('--omsi-only', action='store_true',
+                        help='In test mode, rerun only OMSI on the saved population and '
+                             'reanalyze (same as --mode omsi_rerun). Needs an existing '
+                             'timing_population.npz; framerate/posterior stages are skipped')
     parser.add_argument('--device', default='gpu', choices=['gpu', 'cpu'],
                         help='CASCADE device')
     parser.add_argument('--post-cells', type=int, default=POST_CELLS,
@@ -1839,7 +1843,15 @@ if __name__ == '__main__':
                         help='Parallel MATLAB sessions (caiman_fix, posterior)')
     args = parser.parse_args()
 
-    if args.mode == 'test':
+    if args.mode == 'test' and args.omsi_only:
+        # run_test would rewrite timing_population.npz and drop the other methods
+        skipped = [s for s in args.stages if s in ('framerate', 'posterior')]
+        if skipped:
+            print('--omsi-only: skipping {} (no OMSI-only path).'.format(', '.join(skipped)))
+        _run_omsi_rerun(args.data_dir)
+        print('\nStage analyze...')
+        _analyze_population(args.data_dir)
+    elif args.mode == 'test':
         run_test(args.data_dir, args.stages, args.pop_cells, args.pop_duration,
                  args.fr_rates, args.fr_cells, args.fr_duration,
                  not args.no_matlab, not args.no_cascade, args.device,

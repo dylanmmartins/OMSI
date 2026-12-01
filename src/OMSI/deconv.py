@@ -201,12 +201,14 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
     ray_dir = get_path(
         key='ray_dir',
         prompt='Select a directory for Ray temporary files.\n'
-               'A fast local drive (e.g. SSD scratch space) is recommended.',
+               'A fast local drive (i.e., SSD) is recommended.',
     )
 
     # runtime_env only reaches workers, not raylet etc -- set here too or it logs errors
     os.environ.setdefault('GLOG_minloglevel', '3')
     os.environ.setdefault('RAY_enable_metrics_collection', '0')
+    # ray C++ logs go through spdlog, not glog -- this is what hides the metrics agent warning
+    os.environ.setdefault('RAY_BACKEND_LOG_LEVEL', 'fatal')
 
     ray.init(
         num_cpus=num_cpus,
@@ -223,10 +225,12 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
                 "OPENBLAS_NUM_THREADS": "1",
                 "RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO": "0",
                 "RAY_enable_metrics_collection": "0",
+                "RAY_BACKEND_LOG_LEVEL": "fatal",
                 # quiet C++ glog
                 "GLOG_minloglevel": "3",
             }
         },
+        _system_config={'enable_metrics_collection': False},
         _metrics_export_port=0,
     )
 
@@ -258,7 +262,7 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
 
     del futures
 
-    with tqdm(total=len(pending), desc="Processing cells") as pbar:
+    with tqdm(total=len(pending), desc="Processing with OMSI") as pbar:
         while pending:
             ready, pending = ray.wait(pending, num_returns=1)
             results_list.append(ray.get(ready[0]))
@@ -295,7 +299,7 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
             'Ca_trace': tradpy_calcium,
             'prob_trace': tradpy_prob,
             'spikes': spikes_obj,
-            'spike_train': _spikes_to_train(res['spikes'], n_frames, fs)
+            'spike_train': _spikes_to_train(spikes_obj, n_frames, fs)
         }
     elif benchmark is True:
         return {
@@ -582,7 +586,7 @@ def deconv_from_caiman(datadir, hz=None, outdir=None, save_mat=False, params=Non
 
     print('  Frame rate: {} Hz'.format(fs))
     out_d = outdir if outdir else datadir
-    results = deconv_from_array(dFF=dFF, hz=fs, outdir=out_d, save_mat=save_mat, params=params)
+    results = deconv_from_array(dff=dFF, hz=fs, outdir=out_d, save_mat=save_mat, params=params)
     return results
 
 
@@ -722,7 +726,7 @@ def main(argv=None):
             parser.error('--array requires --hz (frame rate in Hz).')
 
         deconv_from_array(
-            dFF=dFF, f=f, fneu=fneu,
+            dff=dFF, f=f, fneu=fneu,
             hz=hz,
             f_corr=args.f_corr,
             outdir=args.outdir if args.outdir else args.datadir,

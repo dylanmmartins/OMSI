@@ -2406,6 +2406,9 @@ if __name__ == '__main__':
     parser.add_argument('--no-cascade', action='store_true', help='Skip CASCADE')
     parser.add_argument('--no-matlab-fix', action='store_true',
                         help='Skip the corrected CaImAn MCMC')
+    parser.add_argument('--omsi-only', action='store_true',
+                        help='Run only OMSI and merge its rows into the existing results '
+                             '(same as --no-matlab --no-matlab-fix --no-oasis --no-cascade)')
     parser.add_argument('--matlab-workers', type=int, default=CAIMAN_FIX_WORKERS,
                         help='MATLAB parfor workers for the corrected CaImAn MCMC '
                              '(default {})'.format(CAIMAN_FIX_WORKERS))
@@ -2420,6 +2423,11 @@ if __name__ == '__main__':
                         help='Independent simulated populations for the tau, frame-rate and '
                              'noise sweeps (test, tau-noise, noise-cells, fs-sensitivity modes)')
     args = parser.parse_args()
+    if args.omsi_only:
+        if args.no_omsi:
+            parser.error('--omsi-only and --no-omsi cannot be used together')
+        # _save_records/_save_traces merge by model, so other methods' results stay put
+        args.no_matlab = args.no_matlab_fix = args.no_oasis = args.no_cascade = True
     matlab_repeats = (min(args.repeats, 3) if args.matlab_repeats is None
                       else args.matlab_repeats)
 

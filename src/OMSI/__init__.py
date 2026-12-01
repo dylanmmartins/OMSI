@@ -17,9 +17,9 @@ From numpy arrays, either raw F + neuropil or dF/F you already computed:
 
 From the command line:
 
-    python -m OMSI.main --suite2p -dir /data/session -hz 30
-    python -m OMSI.main --caiman  -dir /data/session -hz 30 --mat
-    python -m OMSI.main --array   -dir /data/session -hz 30
+    python -m OMSI.deconv --suite2p -dir /data/session -hz 30
+    python -m OMSI.deconv --caiman  -dir /data/session -hz 30 --mat
+    python -m OMSI.deconv --array   -dir /data/session -hz 30
 
     -dir DIR        data directory (required)
     -hz HZ          frame rate

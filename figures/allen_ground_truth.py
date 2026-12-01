@@ -1905,12 +1905,24 @@ def main():
                         help='Path to raw Allen H5 files (required for test mode)')
     parser.add_argument('--no-matlab', action='store_true',
                         help='Skip traditional MCMC (Matlab) in test mode')
+    parser.add_argument('--omsi-only', action='store_true',
+                        help='In test mode, run only OMSI (same as --mode omsi). Writes '
+                             'allen_data_results_omsi_* files, which plot/print use in place '
+                             'of the OMSI results in the combined files')
     parser.add_argument('--matlab-data-dir', default=_DEFAULT_DATA_DIR,
                         help='Directory containing CaImAn MCMC (MATLAB) results '
                              '(used in plot/print modes)')
     args = parser.parse_args()
 
-    if args.mode == 'test':
+    if args.mode == 'test' and args.omsi_only:
+        # test_figure would rewrite the combined files and rerun CASCADE/OASIS
+        if not args.allen_data_dir:
+            parser.error('--allen-data-dir is required for test mode')
+        test_omsi(
+            data_dir=args.data_dir,
+            allen_data_dir=args.allen_data_dir,
+        )
+    elif args.mode == 'test':
         if not args.allen_data_dir:
             parser.error('--allen-data-dir is required for test mode')
         test_figure(
