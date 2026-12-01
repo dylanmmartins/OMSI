@@ -1,14 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-OMSI/HMC.py
-
-Exact Hamiltonian Monte Carlo sampler for truncated multivariate Gaussians.
-
-Functions
----------
-HMC_exact2
-    Draw L samples from a Gaussian truncated by linear inequality constraints.
-
+exact HMC, truncated gaussian.
 
 DMM, Feb 2026
 """
@@ -19,43 +11,17 @@ import numba as nb
 
 @nb.njit(cache=True, fastmath=True)
 def HMC_exact2(F, g, M, mu_r, cov, L, initial_X):
-    """ Draw L samples from a Gaussian truncated by linear inequality constraints.
+    """L samples from N(mu, M) s.t. F x + g >= 0.
 
-    Implements exact HMC for the distribution p(x) proportional to
-    N(x; mu, M) * I(F*x + g >= 0). Dynamics are exact sinusoidal arcs;
-    boundaries are constraint walls that the momentum reflects off of.
-
-    Parameters
-    ----------
-    F : np.ndarray, shape (m, d)
-        Constraint matrix. Each row is one linear constraint.
-    g : np.ndarray, shape (m, 1)
-        Constraint offsets. Constraint i is satisfied when F[i]*x + g[i] >= 0.
-    M : np.ndarray, shape (d, d)
-        Covariance matrix (if cov=True) or precision matrix (if cov=False).
-    mu_r : np.ndarray, shape (d, 1)
-        Prior mean (if cov=True) or precision-weighted mean (if cov=False).
-    cov : bool
-        True if M is the covariance; False if M is the precision.
-    L : int
-        Number of samples to draw.
-    initial_X : np.ndarray, shape (d, 1)
-        Starting point inside the feasible region.
-
-    Returns
-    -------
-    Xs : np.ndarray, shape (d, L)
-        L samples from the truncated Gaussian, or None if infeasible.
-    bounce_count : int
-        Total number of constraint-wall reflections across all trajectories.
+    cov=True: M is cov, mu_r is mean. else M is precision, mu_r precision-weighted mean.
+    -> Xs (d, L) or None if infeasible, bounce_count
     """
 
     m = g.shape[0]
     if F.shape[0] != m:
         return None, None
 
-    # Whiten the space by Cholesky-factoring M so Hamiltonian dynamics become
-    # simple circular motion (no coupling between dimensions in whitened coords).
+    # whiten via cholesky -> circular dynamics
     if cov:
         mu = mu_r
         g  = g + F @ mu
@@ -73,7 +39,7 @@ def HMC_exact2(F, g, M, mu_r, cov, L, initial_X):
     d            = initial_X.shape[0]
     bounce_count = 0
 
-    # nearzero: avoid re-hitting the same wall immediately after a reflection.
+    # don't re-hit same wall right after bounce
     nearzero     = 10000 * np.finfo(np.float64).eps
 
     F = np.ascontiguousarray(F)
@@ -100,8 +66,7 @@ def HMC_exact2(F, g, M, mu_r, cov, L, initial_X):
     while i < L:
         outer_iter += 1
 
-        # If stuck bouncing and never accepting new samples, fill remaining
-        # slots with the last valid sample and bail out.
+        # stuck -> pad with last sample, bail
         if outer_iter > L * 100:
             for k in range(i, L):
                 Xs[:, k] = last_X.flatten()
@@ -138,13 +103,11 @@ def HMC_exact2(F, g, M, mu_r, cov, L, initial_X):
                     val += F[r, c] * b[c, 0]
                 fb[r, 0] = val
 
-            # For each constraint F[r]*x >= -g[r], the trajectory
-            # x(t) = a*sin(t) + b*cos(t) traces a sinusoid. Find where
-            # each sinusoid crosses zero (hits the constraint boundary).
+            # x(t) = a sin t + b cos t; find wall hit times
             U   = np.sqrt(fa ** 2 + fb ** 2)
             phi = np.arctan2(-fa, fb)
 
-            # Constraints where |g/U| > 1 are never active along this arc.
+            # |g/U| > 1 -> never hit on this arc
             g_over_U = g / U
             pn       = (np.abs(g_over_U) <= 1).flatten()
 
@@ -204,8 +167,7 @@ def HMC_exact2(F, g, M, mu_r, cov, L, initial_X):
             if stop:
                 break
 
-            # Reflect velocity off the j-th constraint wall: subtract
-            # the component normal to the wall (qj is the projection).
+            # reflect V off wall j
             dot_val = 0.0
             for k in range(d):
                 dot_val += F[j, k] * V[k, 0]
@@ -229,7 +191,7 @@ def HMC_exact2(F, g, M, mu_r, cov, L, initial_X):
             last_X = X
             i += 1
 
-    # Transform samples back from whitened coordinates to original space.
+    # unwhiten
     if cov:
         Xs = R.T @ Xs + mu
     else:

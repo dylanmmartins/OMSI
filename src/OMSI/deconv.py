@@ -1,40 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-OMSI/deconv.py
-
-Entry points and Ray-parallel dispatch for MCMC spike deconvolution.
-
-Functions
----------
-_compute_otsu_threshold
-    Scans every split point and picks the threshold maximizing between-class variance.
-prob_from_samples
-    Per-frame spike probability: fraction of samples with at least one spike in each frame.
-spikes_from_samples
-    Per-frame spike probability and called spike times from posterior samples.
-_process_cell
-    Ray remote task: runs MCMC sampler on one cell and returns results dict.
-deconv
-    Dispatches one _process_cell task per cell and assembles output arrays.
-_compute_dff
-    Computes dF/F with neuropil subtraction and near-zero baseline clamping.
-_spikes_to_train
-    Converts per-cell spike time arrays to a (n_cells, n_frames) uint8 spike train.
-_spikes_to_padded
-    Packs per-cell spike time arrays into a NaN-padded (n_cells, max_spikes) array.
-_save_results
-    Writes spike_inference{tag}.npz and optionally a .mat file.
-deconv_from_array
-    Entry point for numpy array inputs.
-deconv_from_suite2p
-    Entry point for suite2p output directories.
-deconv_from_caiman
-    Entry point for CaImAn HDF5 files.
-_build_parser
-    Builds the argparse CLI parser.
-main
-    CLI entry point, dispatches to the appropriate deconv_from_* function.
-
+entry points + ray dispatch.
 
 DMM, Feb 2026
 """
@@ -63,22 +29,7 @@ from .make_mean_sample import make_mean_sample
 
 @numba.jit(nopython=True, cache=True)
 def _compute_otsu_threshold(data):
-    """Otsu threshold via exhaustive between-class variance scan.
-
-    Sorts data, then walks every possible split point and tracks the split
-    maximizing weighted between-class variance. Used to separate noise peaks
-    from real spike peaks in the probability trace.
-
-    Parameters
-    ----------
-    data : np.ndarray
-        1-D array of peak heights.
-
-    Returns
-    -------
-    float
-        Threshold midpoint between the best split pair.
-    """
+    """otsu threshold, noise vs spike peaks"""
 
     n_orig = len(data)
     sorted_data = np.zeros(n_orig + 1, dtype=data.dtype)
@@ -112,26 +63,9 @@ def _compute_otsu_threshold(data):
 
 
 def prob_from_samples(ss, n_frames):
-    """Per-frame spike probability from posterior samples.
+    """P(spike in frame) from samples (1-based times). bursts count once, not E[count]"""
 
-    Each sample adds at most 1 to a frame, even when it puts two or more spikes
-    in that frame (a burst). The result is P(spike in frame), bounded in [0, 1],
-    not the expected spike count per frame.
-
-    Parameters
-    ----------
-    ss : list of np.ndarray
-        Posterior spike time samples, in the sampler's 1-based frame units.
-    n_frames : int
-        Number of frames in the recording.
-
-    Returns
-    -------
-    prob_trace : np.ndarray
-        Fraction of samples with at least one spike in each frame, shape (n_frames,).
-    """
-
-    # Sampler times are 1-based: a spike at t = 101.7 belongs to 0-based frame 100.
+    # 1-based: t = 101.7 -> frame 100
     prob_trace = np.zeros(n_frames, dtype=np.float32)
     for sp_times in ss:
         if len(sp_times) > 0:
@@ -143,57 +77,27 @@ def prob_from_samples(ss, n_frames):
 
 
 def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
-    """Per-frame spike probability and called spike times from posterior samples.
+    """-> (prob_trace, spike times in s).
 
-    Parameters
-    ----------
-    ss : list of np.ndarray
-        Posterior spike time samples, in the sampler's 1-based frame units.
-    n_frames : int
-        Number of frames in the recording.
-    fs : float
-        Frame rate in Hz.
-    lag_s : float, optional
-        Extra lag in seconds to subtract from called spike times. The sampler's
-        kernel already models the rise, so the default is none.
-    spike_method : str, optional
-        'map' (default), 'last', or anything else for Otsu-thresholded peaks.
-
-    Returns
-    -------
-    prob_trace : np.ndarray
-        Fraction of samples with at least one spike in each frame, shape
-        (n_frames,). Bounded in [0, 1]; see prob_from_samples.
-    spikes_sec : np.ndarray
-        Called spike times in seconds.
+    spike_method: 'map' (default), 'last', else otsu peaks.
+    lag_s default 0, kernel already models rise
     """
 
-    # Sampler times follow the MATLAB convention: 1-based, a spike at t first shows in
-    # sample ceil(t) (0-based ceil(t) - 1). So t - 1 is the time on the 0-based frame
-    # clock, and a spike at t = 101.7 belongs to frame 100.
+    # matlab convention, 1-based -> shift to 0-based frame clock
     ss = [np.asarray(sp, dtype=np.float64) - 1.0 for sp in ss]
 
-    # Fraction of samples with at least one spike in each frame. Times are
-    # already shifted to 0-based above, so add the 1 back for prob_from_samples.
+    # already 0-based, add 1 back for prob_from_samples
     prob_trace = prob_from_samples([sp + 1.0 for sp in ss], n_frames)
 
     lag_frames = lag_s * fs
 
     if spike_method == 'last' and len(ss) > 0:
-        # Return the final posterior sample directly -- mirrors CaImAn's
-        # cont_ca_sampler which outputs samples{end} without any post-hoc
-        # scoring. After burn-in the chain draws from the posterior;
-        # taking the last sample avoids MAP's double-penalization of spike
-        # density (sparse prior deflates expected_n, then MAP penalizes
-        # anything above that already-deflated expectation).
+        # last sample, like caiman samples{end}. avoids MAP double-penalizing density
         sp_best    = np.asarray(ss[-1], dtype=np.float64)
         spikes_sec = np.clip(sp_best - lag_frames, 0, n_frames - 1) / fs
 
     elif spike_method == 'map' and len(ss) > 0:
-        # MAP spike calling: select the single posterior sample whose spike
-        # times best agree with the full posterior consensus.
-        # Posterior mean spike count. prob_trace sums to the expected number
-        # of active frames, which undercounts multi-spike frames.
+        # MAP: sample most in line w/ consensus. use mean count, prob_trace undercounts bursts
         expected_n  = float(np.mean([len(sp) for sp in ss]))
         best_i      = 0
         best_score  = -np.inf
@@ -210,8 +114,7 @@ def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
         spikes_sec = np.clip(sp_best - lag_frames, 0, n_frames - 1) / fs
 
     else:
-        # Prob spike calling: smooth the probability trace and apply Otsu
-        # thresholding to find peaks. Kept as a fallback/alternative.
+        # fallback: smoothed prob + otsu peaks
         prob_smooth = gaussian_filter1d(prob_trace, sigma=max(1.5, 0.020 * fs))
 
         peaks, properties = find_peaks(prob_smooth, height=0)
@@ -239,39 +142,10 @@ def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
     return prob_trace, spikes_sec
 
 
-# max_calls=1 tells Ray to kill and restart the worker after each cell,
-# preventing memory from accumulating across cells in long sessions.
+# max_calls=1: fresh worker per cell, no memory buildup
 @ray.remote(max_calls=1)
 def _process_cell(Y_cell, cell_idx, params, true_spikes_cell, fs, n_frames, lag_s=0.0):
-    """Ray remote task: run MCMC sampler on one cell and return results dict.
-
-    Runs cont_ca_sampler, builds the spike probability trace from posterior
-    samples, calls spike selection (last/MAP/prob methods), and optionally
-    computes precision/recall/F1 if ground truth is provided.
-
-    Parameters
-    ----------
-    Y_cell : np.ndarray
-        Fluorescence trace for one cell, shape (n_frames,).
-    cell_idx : int
-        Cell index, used to sort results after parallel collection.
-    params : dict
-        Sampler parameters forwarded to cont_ca_sampler.
-    true_spikes_cell : np.ndarray or None
-        Ground-truth spike times in seconds for this cell, or None.
-    fs : float
-        Frame rate in Hz.
-    n_frames : int
-        Number of frames in the recording.
-    lag_s : float
-        Indicator rise-time lag in seconds to subtract from inferred spike times.
-
-    Returns
-    -------
-    dict
-        Keys: cell_idx, calcium, prob, spikes, precision, recall, F1,
-        final_tau, sn_mad, final_sg, n_samples, time.
-    """
+    """one cell: sample, mean calcium, call spikes, score if ground truth given"""
 
     t0 = time.time()
     SAMPLES = cont_ca_sampler(Y_cell, params)
@@ -311,37 +185,13 @@ def _process_cell(Y_cell, cell_idx, params, true_spikes_cell, fs, n_frames, lag_
     }
 
 
-@no_power_throttling() # on Windows, keep the OS from throttling Ray workers
+@no_power_throttling() # windows: don't throttle ray workers
 def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cpus=None):
-    """Initialize Ray, dispatch one _process_cell task per cell, collect results.
+    """Y (n_cells, n_frames), one ray task per cell. params needs 'f' (Hz).
 
-    Assembles output arrays from per-cell result dicts. Returns a simple dict
-    when benchmark=False, or a full benchmark dict with per-cell accuracy
-    metrics when benchmark=True.
-
-    Parameters
-    ----------
-    Y : np.ndarray
-        Fluorescence array, shape (n_cells, n_frames).
-    params : dict, optional
-        Sampler parameters. Must include 'f' (frame rate in Hz).
-    true_spikes : list of np.ndarray, optional
-        Per-cell ground-truth spike times in seconds. Required for benchmark mode.
-    benchmark : bool
-        If True, return per-cell precision/recall/F1 alongside calcium and spikes.
-    lag_s : float, optional
-        Indicator rise-time lag in seconds. Derived from params['defg'] if omitted,
-        otherwise defaults to 45 ms.
-    num_cpus : int, optional
-        Number of CPU cores Ray may use, i.e. the most cells processed at
-        once. Defaults to every core Ray detects.
-
-    Returns
-    -------
-    dict
-        benchmark=False: Ca_trace, prob_trace, spikes, spike_train.
-        benchmark=True: optim_F1, optim_precision, optim_recall, optim_calcium,
-        optim_prob, optim_spikes, optim_nsamples, optim_times_per_cell.
+    lag_s default 0. num_cpus default all.
+    -> Ca_trace, prob_trace, spikes, spike_train
+    benchmark -> optim_* dict w/ F1/prec/rec (needs true_spikes)
     """
 
     if ray.is_initialized():
@@ -354,10 +204,7 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
                'A fast local drive (e.g. SSD scratch space) is recommended.',
     )
 
-    # runtime_env.env_vars only reaches task/actor workers, not the
-    # raylet/dashboard-agent/driver core-worker processes ray.init() spawns
-    # itself -- set these in the actual process env so the dashboard-less
-    # setup doesn't log connection errors on every run.
+    # runtime_env only reaches workers, not raylet etc -- set here too or it logs errors
     os.environ.setdefault('GLOG_minloglevel', '3')
     os.environ.setdefault('RAY_enable_metrics_collection', '0')
 
@@ -370,15 +217,13 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
         logging_level=logging.FATAL,
         runtime_env={
             "env_vars": {
-                # Pin each worker to a single thread so Ray processes don't
-                # fight each other for CPU cores (Ray parallelizes at the
-                # process level).
+                # 1 thread per worker, ray parallelizes by process
                 "OMP_NUM_THREADS": "1",
                 "MKL_NUM_THREADS": "1",
                 "OPENBLAS_NUM_THREADS": "1",
                 "RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO": "0",
                 "RAY_enable_metrics_collection": "0",
-                # Suppress C++ glog messages from gcs_server, raylet, core_worker.
+                # quiet C++ glog
                 "GLOG_minloglevel": "3",
             }
         },
@@ -466,56 +311,19 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
 
 
 def _compute_dff(f, fneu=None, f_corr=0.7, baseline_pct=8):
-    """Compute dF/F with neuropil subtraction and near-zero baseline clamping.
-
-    Subtracts f_corr * fneu from f, computes baseline as the baseline_pct
-    percentile, then clamps near-zero baselines to 1 to avoid divide-by-zero.
-    Uses abs in the denominator so dF/F stays positive when baseline goes
-    negative.
-
-    Parameters
-    ----------
-    f : np.ndarray
-        Raw fluorescence, shape (n_cells, n_frames).
-    fneu : np.ndarray, optional
-        Neuropil fluorescence, same shape as f. Skipped if None.
-    f_corr : float
-        Neuropil correction coefficient.
-    baseline_pct : float
-        Percentile of the corrected trace used as the dF/F baseline.
-
-    Returns
-    -------
-    np.ndarray
-        dF/F array, same shape as f.
-    """
+    """dF/F: f - f_corr*fneu, pct baseline, |baseline| in denom"""
 
     f_corr_traces = f - f_corr * fneu if fneu is not None else f.copy()
     baseline = np.percentile(f_corr_traces, baseline_pct, axis=1, keepdims=True)
 
-    # Near-zero baseline causes division to blow up -- clamp to 1.
+    # near-zero baseline -> 1
     baseline = np.where(np.abs(baseline) < 1.0, 1.0, baseline)
 
     return (f_corr_traces - baseline) / np.abs(baseline)
 
 
 def _spikes_to_train(spike_times_list, n_frames, hz):
-    """Convert per-cell spike time arrays to a (n_cells, n_frames) uint8 spike train.
-
-    Parameters
-    ----------
-    spike_times_list : list of np.ndarray
-        Per-cell spike times in seconds.
-    n_frames : int
-        Number of frames in the recording.
-    hz : float
-        Frame rate in Hz.
-
-    Returns
-    -------
-    np.ndarray
-        Binary spike train, shape (n_cells, n_frames), dtype uint8.
-    """
+    """spike times (s) -> (n_cells, n_frames) uint8 train"""
 
     n_cells = len(spike_times_list)
     train = np.zeros((n_cells, n_frames), dtype=np.uint8)
@@ -532,18 +340,7 @@ def _spikes_to_train(spike_times_list, n_frames, hz):
 
 
 def _spikes_to_padded(spike_times_list):
-    """Pack per-cell spike time arrays into a NaN-padded (n_cells, max_spikes) array.
-
-    Parameters
-    ----------
-    spike_times_list : list of np.ndarray
-        Per-cell spike times in seconds.
-
-    Returns
-    -------
-    np.ndarray
-        Float64 array of shape (n_cells, max_spikes), NaN-padded.
-    """
+    """spike times -> NaN-padded (n_cells, max_spikes)"""
 
     n_cells = len(spike_times_list)
     lengths = [len(np.asarray(sp)) for sp in spike_times_list]
@@ -558,37 +355,9 @@ def _spikes_to_padded(spike_times_list):
 
 
 def _save_results(results, dFF, hz, outdir, tag='', save_mat=False):
-    """Write spike_inference{tag}.npz and optionally a .mat file.
+    """write spike_inference{tag}.npz (+ .mat). -> npz path
 
-    Saved arrays
-    ------------
-    dFF          : (n_cells, n_frames) dF/F input used for inference.
-    Ca_trace     : (n_cells, n_frames) MCMC-reconstructed calcium signal.
-    prob_trace   : (n_cells, n_frames) per-frame spike-probability trace.
-    spike_train  : (n_cells, n_frames) uint8 binary spike train.
-    spike_times  : (n_cells, max_spikes) spike times in seconds, NaN-padded.
-    n_spikes     : (n_cells,) number of detected spikes per cell.
-    hz           : scalar frame rate used during inference.
-
-    Parameters
-    ----------
-    results : dict
-        Output of deconv -- must contain Ca_trace, prob_trace, spike_train, spikes.
-    dFF : np.ndarray
-        dF/F array passed to deconv, saved alongside inference outputs.
-    hz : float
-        Frame rate in Hz.
-    outdir : str
-        Directory to write output files.
-    tag : str
-        String appended to the output filename stem.
-    save_mat : bool
-        If True, also write a MATLAB-compatible .mat file.
-
-    Returns
-    -------
-    str
-        Absolute path to the saved .npz file.
+    saves dFF, Ca_trace, prob_trace, spike_train, spike_times (NaN-padded), n_spikes, hz
     """
 
     os.makedirs(outdir, exist_ok=True)
@@ -633,36 +402,8 @@ def _save_results(results, dFF, hz, outdir, tag='', save_mat=False):
 
 def deconv_from_array(dff=None, f=None, fneu=None, hz=0, f_corr=0.7,
                       outdir=None, tag='', save_mat=False, params=None):
-    """Entry point for numpy array inputs.
-
-    Computes dF/F if not provided, runs deconv, and optionally saves results.
-
-    Parameters
-    ----------
-    dff : np.ndarray, optional
-        Pre-computed dF/F array, shape (n_cells, n_frames). If None, computed
-        from f and fneu.
-    f : np.ndarray, optional
-        Raw fluorescence array. Used only when dff is None.
-    fneu : np.ndarray, optional
-        Neuropil fluorescence array. Used only when dff is None.
-    hz : float
-        Imaging frame rate in Hz. Must be positive.
-    f_corr : float
-        Neuropil correction coefficient passed to _compute_dff.
-    outdir : str, optional
-        Directory to write result files. If None, results are not saved.
-    tag : str
-        Tag appended to output filename stem.
-    save_mat : bool
-        If True, also save a MATLAB-compatible .mat file.
-    params : dict, optional
-        Sampler parameters forwarded to deconv.
-
-    Returns
-    -------
-    dict
-        Output of deconv -- Ca_trace, prob_trace, spikes, spike_train.
+    """numpy entry. dff (n_cells, n_frames), or f (+ fneu) to compute it. hz required.
+    outdir=None -> don't save. -> deconv output
     """
 
     if hz <= 0:
@@ -689,35 +430,10 @@ def deconv_from_array(dff=None, f=None, fneu=None, hz=0, f_corr=0.7,
 
 def deconv_from_suite2p(datadir, hz=None, f_corr=0.7, planes=None,
                         cells_only=True, outdir=None, save_mat=False, params=None):
-    """Entry point for suite2p output directories.
+    """suite2p entry. looks in suite2p/plane*/, then plane*/, then datadir/F.npy.
 
-    Loads F.npy, Fneu.npy, iscell.npy, and ops.npy per plane, then calls
-    deconv_from_array for each plane.
-
-    Parameters
-    ----------
-    datadir : str
-        Path to the data directory. Searches for suite2p/plane*/ subdirectories,
-        then plane*/ directly, then F.npy in datadir itself.
-    hz : float, optional
-        Imaging frame rate in Hz. Read from ops.npy when omitted.
-    f_corr : float
-        Neuropil correction coefficient.
-    planes : list of int, optional
-        Plane indices to process. Defaults to all planes found.
-    cells_only : bool
-        If True, keep only ROIs classified as cells by suite2p (iscell[:,0]==1).
-    outdir : str, optional
-        Directory to write result files. Defaults to each plane subdirectory.
-    save_mat : bool
-        If True, also save a MATLAB-compatible .mat file per plane.
-    params : dict, optional
-        Sampler parameters forwarded to deconv_from_array.
-
-    Returns
-    -------
-    dict
-        Mapping of plane name to deconv_from_array output dict.
+    hz from ops.npy if omitted. outdir default = each plane dir.
+    -> {plane_name: deconv output}
     """
 
     suite2p_root = os.path.join(datadir, 'suite2p')
@@ -762,8 +478,7 @@ def deconv_from_suite2p(datadir, hz=None, f_corr=0.7, planes=None,
         F    = np.load(f_path,    allow_pickle=True).astype(np.float32)
         Fneu = np.load(fneu_path, allow_pickle=True).astype(np.float32)
 
-        # iscell[:,0]: binary cell/not-cell classification from suite2p.
-        # Column 1 is classifier probability -- not needed here.
+        # iscell[:,0] = cell/not-cell (col 1 is prob, unused)
         if cells_only and os.path.isfile(iscell_path):
             iscell = np.load(iscell_path, allow_pickle=True)
             cell_mask = iscell[:, 0].astype(bool)
@@ -807,28 +522,8 @@ def deconv_from_suite2p(datadir, hz=None, f_corr=0.7, planes=None,
 
 
 def deconv_from_caiman(datadir, hz=None, outdir=None, save_mat=False, params=None):
-    """Entry point for CaImAn HDF5 files.
-
-    Reads F_dff directly if present, otherwise computes dF/F from the raw
-    component traces C. Calls deconv_from_array with the result.
-
-    Parameters
-    ----------
-    datadir : str
-        Directory containing a CaImAn .hdf5 or .h5 result file.
-    hz : float, optional
-        Imaging frame rate in Hz. Read from HDF5 metadata when omitted.
-    outdir : str, optional
-        Directory to write result files. Defaults to datadir.
-    save_mat : bool
-        If True, also save a MATLAB-compatible .mat file.
-    params : dict, optional
-        Sampler parameters forwarded to deconv_from_array.
-
-    Returns
-    -------
-    dict
-        Output of deconv_from_array -- Ca_trace, prob_trace, spikes, spike_train.
+    """caiman entry. first .hdf5/.h5 in datadir; F_dff if there, else dF/F from C.
+    hz from file metadata if omitted. outdir default = datadir
     """
 
     candidates = (
@@ -865,8 +560,7 @@ def deconv_from_caiman(datadir, hz=None, outdir=None, save_mat=False, params=Non
                     'Pass --hz explicitly.'
                 )
 
-        # Prefer F_dff if CaImAn already computed it, otherwise fall back to
-        # raw component traces C and compute dF/F manually.
+        # prefer F_dff, else C
         if 'estimates/F_dff' in hf:
             raw = hf['estimates/F_dff'][()]
             if raw is not None and np.ndim(raw) == 2 and raw.shape[0] > 0:
@@ -880,7 +574,7 @@ def deconv_from_caiman(datadir, hz=None, outdir=None, save_mat=False, params=Non
                     'CaImAn file. Make sure you saved a completed CNMF object.'
                 )
             C = hf['estimates/C'][()].astype(np.float32)
-            # 8th percentile as rough baseline estimate -- same logic as _compute_dff.
+            # p8 baseline, like _compute_dff
             baseline = np.percentile(C, 8, axis=1, keepdims=True)
             baseline = np.where(np.abs(baseline) < 1e-6, 1e-6, baseline)
             dFF = (C - baseline) / np.abs(baseline)
@@ -898,23 +592,22 @@ def _build_parser():
         prog='OMSI',
         description=(
             'Optimized MCMC spike deconvolution.\n\n'
-            'Provide one source flag (--suite2p, --caiman, or --array) to '
-            'select the input format, then supply the data directory with -dir.'
+            'Pick an input type (--suite2p, --caiman, or --array) and point -dir at your data.'
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""\
             Examples
             --------
-            # suite2p output directory (frame rate auto-read from ops.npy)
+            # suite2p (frame rate comes from ops.npy)
             python -m OMSI.deconv --suite2p -dir /data/mouse1/suite2p
 
-            # suite2p, explicit frame rate, two planes, save elsewhere
+            # suite2p, two planes, save somewhere else
             python -m OMSI.deconv --suite2p -dir /data/mouse1 -hz 30 --plane 0 1 --outdir /results
 
-            # CaImAn HDF5 file
+            # CaImAn
             python -m OMSI.deconv --caiman -dir /data/mouse1 -hz 30
 
-            # Raw numpy arrays (pass paths as positional arguments)
+            # numpy arrays
             python -m OMSI.deconv --array -dir /data/mouse1 -hz 30
         """),
     )
@@ -922,58 +615,51 @@ def _build_parser():
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument(
         '--suite2p', action='store_true',
-        help='Load data from suite2p output directory.',
+        help='suite2p output directory.',
     )
     src.add_argument(
         '--caiman', action='store_true',
-        help='Load data from a CaImAn HDF5 result file.',
+        help='CaImAn HDF5 results.',
     )
     src.add_argument(
         '--array', action='store_true',
-        help='Load raw fluorescence from numpy .npy files in -dir. '
-             'Expects F.npy (and optionally Fneu.npy, dFF.npy).',
+        help='.npy files in -dir: F.npy (plus Fneu.npy if you have it) or dFF.npy.',
     )
 
     parser.add_argument(
         '-dir', '--datadir', type=str, required=True,
         metavar='DIR',
-        help='Path to the data directory.',
+        help='Data directory.',
     )
     parser.add_argument(
         '-hz', '--sample_rate', type=float, default=None,
         metavar='HZ',
-        help='Imaging frame rate in Hz.  For --suite2p and --caiman this is '
-             'read from the saved metadata when omitted.',
+        help='Frame rate in Hz. Optional for suite2p/CaImAn (read from metadata).',
     )
     parser.add_argument(
         '--outdir', type=str, default=None,
         metavar='DIR',
-        help='Directory to write result files.  Defaults to the input '
-             'directory (or plane sub-directory for suite2p).',
+        help='Where to save results. Defaults to the input dir (or each plane dir for suite2p).',
     )
     parser.add_argument(
         '--mat', action='store_true', default=False,
-        help='In addition to the .npz file, also save a MATLAB-compatible '
-             '.mat file (requires scipy).',
+        help='Save a .mat file alongside the .npz.',
     )
 
     s2p = parser.add_argument_group('suite2p options')
     s2p.add_argument(
         '--f-corr', type=float, default=0.7,
         metavar='COEFF',
-        help='Neuropil correction coefficient: F_corr = F - COEFF * Fneu '
-             '(default: 0.7).',
+        help='Neuropil coefficient, F - COEFF * Fneu (default: 0.7).',
     )
     s2p.add_argument(
         '--plane', type=int, nargs='+', default=None,
         metavar='N',
-        help='Plane index/indices to process (e.g. --plane 0 1).  '
-             'Defaults to all planes found.',
+        help='Which planes to run (e.g. --plane 0 1). Defaults to all of them.',
     )
     s2p.add_argument(
         '--all-rois', action='store_true', default=False,
-        help='Process all ROIs, including those not classified as cells by '
-             'suite2p.  Default behavior keeps only cells (iscell[:,0]==1).',
+        help='Include ROIs suite2p didn\'t mark as cells.',
     )
 
     return parser

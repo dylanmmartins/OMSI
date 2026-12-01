@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
 """
-OMSI/make_G_matrix.py
-
-Builds the sparse AR Toeplitz matrix used to model calcium dynamics.
-
-Functions
----------
-make_G_matrix
-    Create sparse Toeplitz G matrix encoding AR(p) dynamics.
-
-
 DMM, Feb 2026
 """
 
@@ -18,25 +8,8 @@ import scipy.sparse as sps
 
 
 def make_G_matrix(T, g, segment_lengths=None):
-    """ Create sparse Toeplitz G matrix encoding AR(p) dynamics.
-
-    Each row encodes calcium[t] - g1*calcium[t-1] - g2*calcium[t-2] = spikes[t],
-    so the diagonals are [-g2, -g1, 1] at offsets [-2, -1, 0] for AR(2).
-
-    Parameters
-    ----------
-    T : int
-        Number of time frames.
-    g : array-like
-        AR coefficients [g1, ...] or [g1, g2] for AR(1)/AR(2).
-    segment_lengths : array-like or None
-        If provided, zero out coupling entries between segments so AR dynamics
-        don't leak across recording boundaries.
-
-    Returns
-    -------
-    scipy.sparse.csr_matrix
-        Sparse G matrix of shape (T, T).
+    """(T, T) csr. row t: c[t] - g1*c[t-1] - g2*c[t-2] = s[t].
+    segment_lengths -> no AR coupling across segments
     """
 
     g = np.atleast_1d(g).flatten()
@@ -52,8 +25,7 @@ def make_G_matrix(T, g, segment_lengths=None):
     G = sps.diags(vals, offsets, shape=(T, T), format='lil')
 
     if segment_lengths is not None:
-        # Zero out entries that would couple the last frame of one segment to
-        # the first frame of the next -- AR dynamics shouldn't leak across boundaries.
+        # cut coupling across segment boundaries
         segment_lengths = np.atleast_1d(segment_lengths).flatten()
         sl = np.concatenate(([0], np.cumsum(segment_lengths)))
 

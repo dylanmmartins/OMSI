@@ -1,20 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-OMSI/_config.py
-
-Read and write user-specific path configuration for Ray and other scratch directories.
-
-Functions
----------
-_load
-    Read internals.yaml into a dict.
-_save
-    Write a config dict back to internals.yaml.
-_pick_directory
-    Show a native file dialog and return the chosen path.
-get_path
-    Get or set a user path in config; shows dialog on first run.
-
+user path config (ray dir etc) in internals.yaml.
 
 DMM, March 2026
 """
@@ -26,16 +12,7 @@ _CONFIG_FILE = os.path.join(_REPO_ROOT, 'internals.yaml')
 
 
 def _load() -> dict:
-    """ Read internals.yaml into a dict.
-
-    Hand-rolled parser for "key: value" lines -- avoids adding PyYAML as a
-    dependency. Skips blank lines and comments.
-
-    Returns
-    -------
-    dict
-        Key-value pairs from internals.yaml, or empty dict if file absent.
-    """
+    """internals.yaml -> dict. hand-rolled "key: value" parser, no PyYAML dep"""
 
     if not os.path.exists(_CONFIG_FILE):
         return {}
@@ -52,7 +29,7 @@ def _load() -> dict:
 
 
 def _save(config: dict) -> None:
-    """ Write config dict back to internals.yaml. """
+    """dict -> internals.yaml"""
 
     with open(_CONFIG_FILE, 'w') as fh:
         fh.write('# OMSI user path configuration -- auto-generated, do not commit\n')
@@ -62,21 +39,7 @@ def _save(config: dict) -> None:
 
 
 def _pick_directory(prompt: str) -> str:
-    """ Show a native file dialog and return the chosen directory path.
-
-    Falls back to system temp directory if tkinter is not available
-    (e.g. headless servers).
-
-    Parameters
-    ----------
-    prompt : str
-        Message shown in the dialog box.
-
-    Returns
-    -------
-    str
-        Path to the chosen directory.
-    """
+    """folder picker dialog. no tkinter / headless -> system temp dir"""
 
     try:
         import tkinter as tk
@@ -113,20 +76,7 @@ def _pick_directory(prompt: str) -> str:
 
 
 def get_path(key: str, prompt: str) -> str:
-    """ Get or set a user path in config; shows dialog on first run.
-
-    Parameters
-    ----------
-    key : str
-        Config key to look up or store (e.g. 'ray_dir').
-    prompt : str
-        Message shown if path has not been configured yet.
-
-    Returns
-    -------
-    str
-        Absolute path for the requested key.
-    """
+    """config path for key (e.g. 'ray_dir'); dialog on first run"""
 
     config = _load()
 

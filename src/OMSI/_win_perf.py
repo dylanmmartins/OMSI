@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-src/OMSI/_win_perf.py
+stop windows throttling OMSI + workers during inference.
+this closes a huge gap between windows and linux
 
-Keep Windows from throttling OMSI and its worker processes while inference runs.
-
-DMM, September 2026
+DMM, Sept 2026
 """
 
 import contextlib

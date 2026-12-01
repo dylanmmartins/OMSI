@@ -1,66 +1,43 @@
 # -*- coding: utf-8 -*-
 """
-OMSI -- Optimized Markov chain Monte Carlo spike inference
+OMSI -- Optimized MCMC Spike Inference
 
-Continuous-time Markov chain Monte Carlo (MCMC) algorithm for inferring spike
-times from dF/F traces recorded with calcium indicators.
+Continuous-time MCMC for pulling spike times out of calcium dF/F traces.
 
-If running from Suite2P:
-
-    import OMSI
-    results = OMSI.deconv_from_suite2p(
-        '/path/to/suite2p/output'
-    )
-
-If running from CaImAn:
+From suite2p or CaImAn output:
 
     import OMSI
-    results = OMSI.deconv_from_caiman(
-        '/path/to/caiman/results'
-    )
+    results = OMSI.deconv_from_suite2p('/path/to/suite2p/output')
+    results = OMSI.deconv_from_caiman('/path/to/caiman/results')
 
-If running on a numpy array of fluorescence (F) and
-neuropil fluorescence (Fneu):
+From numpy arrays, either raw F + neuropil or dF/F you already computed:
 
-    import OMSI
-    results = OMSI.deconv_from_array(
-        f=F, fneu=Fneu, hz=30.0, outdir='/path/to/save'
-    )
+    results = OMSI.deconv_from_array(f=F, fneu=Fneu, hz=30.0, outdir='/path/to/save')
+    results = OMSI.deconv_from_array(dff=dFF, hz=30.0)
 
-If running on a numpy array of dF/F (dff):
-
-    import OMSI
-    results = OMSI.deconv_from_array(
-        dff=dFF
-    )
-
-If running from command line:
+From the command line:
 
     python -m OMSI.main --suite2p -dir /data/session -hz 30
     python -m OMSI.main --caiman  -dir /data/session -hz 30 --mat
     python -m OMSI.main --array   -dir /data/session -hz 30
 
-    and add the flags
+    -dir DIR        data directory (required)
+    -hz HZ          frame rate
+    --outdir DIR    where to save (default: input dir)
+    --mat           also save a .mat
+    --f-corr 0.7    neuropil coefficient (suite2p only)
+    --plane 0 1     which planes (suite2p only)
+    --all-rois      include non-cell ROIs (suite2p only)
 
-        -dir /path/to/data        for the data directory (required)
-        -hz 30.0                  for the sample rate in Hz
-        --outdir /path/to/save    to specify an output directory (defaults to input dir)
-        --mat                     to save a .mat file in addition to the npz file
-        --f-corr 0.7              to specify the neuropil correction coefficient (suite2p only, default: 0.7)
-        --plane 0 1               to specify plane index/indices to process (suite2p only)
-        --all-rois                to process all ROIs, including those not classified as cells by suite2p (suite2p only, default: False)
+You get back a dict:
 
-Each function returns a dict with keys:
+    Ca_trace    (n_cells, n_frames)  reconstructed calcium
+    prob_trace  (n_cells, n_frames)  per-frame spike probability
+    spikes      (n_cells,) object    spike times in seconds
+    spike_train (n_cells, n_frames)  binary spike train
 
-    Ca_trace    (n_cells, n_frames)  - MCMC-reconstructed calcium signal
-    prob_trace  (n_cells, n_frames)  - per-frame spike-probability trace
-    spikes      (n_cells,) object    - per-cell spike times in seconds
-    spike_train (n_cells, n_frames)  - binary, frame-resolved spike train
-
-When `outdir` is provided, results are written into a numpy npz file,
-"spike_inference.npz" containing the above arrays. The npz file  will
-also contain n_spikes (number of spikes per cell), dFF (the input dF/F array),
-and hz (the sampling rate). Pass `save_mat=True` to also write a .mat file.
+Pass `outdir` and it all gets saved to spike_inference.npz, plus n_spikes,
+dFF, and hz. `save_mat=True` writes a .mat too.
 
 DMM, Feb 2026
 """
