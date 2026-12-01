@@ -681,7 +681,7 @@ def _run_cell(task):
         tr = _scalar_traces(ch, fs, r['lam_scale'])
         autos.append({
             'B_final': b0, 'stop_idx': stop, 'time': r['time'],
-            'hit_max': stop >= int(params.get('max_sweeps', 1000)),
+            'hit_max': stop >= int(params.get('max_sweeps', 3000)),
             'vs_ref_frame': _trace_agree(prob, pooled_ref),
             'prob': prob, 'spikes': sp,
             'score': _score(true_sp, sp, fs),

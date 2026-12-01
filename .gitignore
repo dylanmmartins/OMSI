@@ -217,6 +217,7 @@ settings.json
 *.mat
 *.h5
 *.npy
+figures/data/*
 
 *.npz.excluded
 *.npz.bak

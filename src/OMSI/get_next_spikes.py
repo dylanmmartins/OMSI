@@ -27,9 +27,10 @@ def get_next_spikes(curr_spikes, n_spikes, curr_calcium, calcium_signal,
     """ Run one sweep of Metropolis-Hastings moves over the continuous-time spike train.
 
     Two move types per sweep. Time-shift moves nudge each existing spike to a nearby
-    time drawn from a Gaussian. Birth-death moves propose adding a spike at a random
-    time and removing a random existing one. Both accept or reject via Metropolis ratio
-    of calcium log-likelihood under proposed vs. current spike train.
+    time drawn from a Gaussian. Birth-death moves propose either adding a spike at a
+    random time or removing a random existing one, chosen with equal probability. Both
+    accept or reject via Metropolis ratio of calcium log-likelihood under proposed vs.
+    current spike train.
 
     Parameters
     ----------
@@ -58,7 +59,8 @@ def get_next_spikes(curr_spikes, n_spikes, curr_calcium, calcium_signal,
     proposal_std : float
         Standard deviation for time-shift proposals, in frames.
     add_move : int
-        Number of birth-death pairs to attempt per sweep.
+        Half the number of birth-death attempts per sweep, so on average add_move
+        births and add_move deaths are proposed.
     dt : float
         Frame duration in seconds (1 / frame_rate).
     A : float
@@ -127,38 +129,43 @@ def get_next_spikes(curr_spikes, n_spikes, curr_calcium, calcium_signal,
 
         time_moves[1] += 1
 
-    # Birth-death moves: propose adding a spike at a random time and removing a random
-    # existing one. Pairing them keeps chain reversible. add_move sets pairs per sweep.
-    for ii in range(add_move):
+    # Birth-death moves: each attempt picks a birth or a death with equal probability,
+    # so the move-type probabilities cancel in the MH ratios below and each attempt
+    # leaves the target invariant. Always proposing a birth and then a death would not.
+    # A death with no spikes to remove counts as a rejection. 2 * add_move attempts
+    # gives add_move births and add_move deaths per sweep on average.
+    for ii in range(2 * add_move):
 
-        tmpi = T * dt * np.random.rand()
+        if np.random.rand() < 0.5:
 
-        _, _, _, delta_ll = add_spike(
-            si, n_spikes, new_calcium, logC, ef_h, ef_d, ef_nh, ef_nd,
-            tau, calcium_signal, tmpi, dt, A, check_only=True
-        )
-        logC_ = logC + delta_ll
+            tmpi = T * dt * np.random.rand()
 
-        # fprob: density of proposing this time, uniform over [0, T*dt].
-        # rprob: prob of selecting this spike for removal in reverse move.
-        # MH ratio includes Poisson prior on spike count via lam_val.
-        fprob = 1.0 / (T * dt)
-        rprob = 1.0 / (n_spikes + 1)
-
-        ratio = np.exp((logC_ - logC) / (2 * calcium_noise_var)) * (rprob / fprob) * lam_val
-
-        if np.random.rand() < ratio:
-
-            si, n_spikes, new_calcium, logC_ = add_spike(
+            _, _, _, delta_ll = add_spike(
                 si, n_spikes, new_calcium, logC, ef_h, ef_d, ef_nh, ef_nd,
-                tau, calcium_signal, tmpi, dt, A, check_only=False
+                tau, calcium_signal, tmpi, dt, A, check_only=True
             )
+            logC_ = logC + delta_ll
 
-            logC = logC_
-            add_moves[0] += 1
-        add_moves[1] += 1
+            # fprob: density of proposing this time, uniform over [0, T*dt].
+            # rprob: prob of selecting this spike for removal in reverse move.
+            # MH ratio includes Poisson prior on spike count via lam_val.
+            fprob = 1.0 / (T * dt)
+            rprob = 1.0 / (n_spikes + 1)
 
-        if n_spikes > 0:
+            ratio = np.exp((logC_ - logC) / (2 * calcium_noise_var)) * (rprob / fprob) * lam_val
+
+            if np.random.rand() < ratio:
+
+                si, n_spikes, new_calcium, logC_ = add_spike(
+                    si, n_spikes, new_calcium, logC, ef_h, ef_d, ef_nh, ef_nd,
+                    tau, calcium_signal, tmpi, dt, A, check_only=False
+                )
+
+                logC = logC_
+                add_moves[0] += 1
+            add_moves[1] += 1
+
+        elif n_spikes > 0:
             tmpi_idx = np.random.randint(0, n_spikes)
             tmpi_val = si[tmpi_idx]
 
