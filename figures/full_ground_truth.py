@@ -452,7 +452,6 @@ def process_dataset(ds_folder, ground_truth_dir, model, loo_models_dir=None):
         for length, idx in sorted(groups.items()):
             dff_2d = np.stack([cells[i]['fluo'].astype(np.float32) for i in idx], axis=0)
             try:
-                _settle_ray()
                 od = OMSI.deconv(dff_2d, params, benchmark=True)
                 for row, i in enumerate(idx):
                     probs_list[i] = od['optim_prob'][row]

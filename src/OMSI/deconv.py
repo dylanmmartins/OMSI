@@ -184,19 +184,9 @@ def _process_cell(Y_cell, cell_idx, params, true_spikes_cell, fs, n_frames, lag_
         'time':      time_taken,
     }
 
+_ray_num_cpus = None
 
-@no_power_throttling() # windows: don't throttle ray workers
-def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cpus=None):
-    """Y (n_cells, n_frames), one ray task per cell. params needs 'f' (Hz).
-
-    lag_s default 0. num_cpus default all.
-    -> Ca_trace, prob_trace, spikes, spike_train
-    benchmark -> optim_* dict w/ F1/prec/rec (needs true_spikes)
-    """
-
-    if ray.is_initialized():
-        ray.shutdown()
-
+def _init_ray(num_cpus):
     from OMSI._config import get_path
     ray_dir = get_path(
         key='ray_dir',
@@ -212,6 +202,7 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
 
     ray.init(
         num_cpus=num_cpus,
+        object_store_memory=2 * 1024**3,
         _temp_dir=ray_dir,
         ignore_reinit_error=False,
         include_dashboard=False,
@@ -233,6 +224,26 @@ def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cp
         _system_config={'enable_metrics_collection': False},
         _metrics_export_port=0,
     )
+
+
+@no_power_throttling()
+def deconv(Y, params=None, true_spikes=None, benchmark=False, lag_s=None, num_cpus=None):
+    """Y (n_cells, n_frames), one ray task per cell. params needs 'f' (Hz).
+
+    lag_s default 0. num_cpus default all.
+    -> Ca_trace, prob_trace, spikes, spike_train
+    benchmark -> optim_* dict w/ F1/prec/rec (needs true_spikes)
+    """
+
+    global _ray_num_cpus
+
+    if ray.is_initialized() and _ray_num_cpus != num_cpus:
+        ray.shutdown()
+        time.sleep(2)  # let the old ray release ports + memory
+
+    if not ray.is_initialized():
+        _ray_num_cpus = num_cpus
+        _init_ray(num_cpus)
 
     Y = np.atleast_2d(Y)
     n_cells, n_frames = Y.shape

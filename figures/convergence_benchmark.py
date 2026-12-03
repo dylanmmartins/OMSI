@@ -2,8 +2,6 @@
 """
 figures/convergence_benchmark.py
 
-Checks OMSI's auto-stop rule against conventional multi-chain MCMC diagnostics.
-
 DMM, September 2026
 """
 
@@ -681,7 +679,7 @@ def _run_cell(task):
         tr = _scalar_traces(ch, fs, r['lam_scale'])
         autos.append({
             'B_final': b0, 'stop_idx': stop, 'time': r['time'],
-            'hit_max': stop >= int(params.get('max_sweeps', 3000)),
+            'hit_max': stop >= int(params.get('max_sweeps', 1000)),
             'vs_ref_frame': _trace_agree(prob, pooled_ref),
             'prob': prob, 'spikes': sp,
             'score': _score(true_sp, sp, fs),
@@ -1326,8 +1324,8 @@ def plot_frame_figure(data_dir=_DEFAULT_DATA_DIR, examples=None):
     # Fixed 8 x 7 in page with explicit margins -- saved without
     # bbox_inches='tight' so the output size stays exactly that.
     n_ex = len(exs)
-    fig_h = 7.0
-    fig = plt.figure(figsize=(8.0, fig_h), dpi=300)
+    fig_h = 5.0
+    fig = plt.figure(figsize=(6, fig_h), dpi=300)
     gs = gridspec.GridSpec(2, 1, figure=fig, left=0.08, right=0.98,
                            top=1 - 0.35 / fig_h, bottom=0.42 / fig_h,
                            hspace=0.3, height_ratios=[1.6, 3.9])
@@ -1664,7 +1662,7 @@ def main():
                   n_sweeps=args.n_sweeps, n_auto=args.n_auto, n_allen=args.n_allen,
                   n_extend=args.n_extend, extend_sweeps=args.extend_sweeps)
         if args.pilot:
-            kw.update(n_cells=3, n_sweeps=1500, n_auto=2, n_allen=2, extend_sweeps=3000)
+            kw.update(n_cells=3, n_sweeps=1500, n_auto=2, n_allen=2, extend_sweeps=1000)
         run_test(data_dir=data_dir, warmup_frac=args.warmup_frac,
                  allen_h5=args.allen_h5, workers=args.workers, seed=args.seed,
                  overwrite=args.overwrite, **kw)

@@ -37,7 +37,7 @@ mpl.rcParams['font.size'] = 7
 
 np.random.seed(3)
 
-FS       = 30.0
+FS       = 10.0
 DURATION = 60 * 20
 TAU      = 1.2
 N_CELLS  = 500
@@ -48,8 +48,8 @@ DRIFT_SD        = 0.2
 DRIFT_TIMESCALE = 60.0
 TAU_CV          = 0.05
 BETA     = 0.5
-USE_STRICT_ACCURACY = True
-CAIMAN_WORKERS = 8  # MATLAB parfor pool size for CaImAn MCMC (0 = serial for-loop)
+USE_STRICT_ACCURACY = False
+CAIMAN_WORKERS = 0
 
 COLORS = {
     'OMSI':      '#4C72B0',

@@ -296,6 +296,7 @@ def _simulate(n_cells, fs, duration, seed, return_sigma=False):
         return noisy, true_spikes, np.std(noisy - clean, axis=1)
     return noisy, true_spikes
 
+CASCADE_ENV = os.environ.get('CASCADE_ENV', 'cascade_gpu')
 
 def _conda():
     # On Windows conda is a .bat, which subprocess only finds through shutil.which.
@@ -308,7 +309,7 @@ def _ensure_cascade_model(model):
             "'Pretrained_models'); "
             "os.path.isdir(os.path.join(f, {m!r})) or "
             "c.download_model({m!r}, model_folder=f, verbose=1)").format(m=model)
-    subprocess.run([_conda(), 'run', '-n', 'cascade', 'python', '-c', code], check=True)
+    subprocess.run([_conda(), 'run', '-n', CASCADE_ENV, 'python', '-c', code], check=True)
 
 
 def _run_cascade_at(dff, fs, work_dir, device='gpu'):
@@ -328,7 +329,7 @@ def _run_cascade_at(dff, fs, work_dir, device='gpu'):
     outp = os.path.join(work_dir, 'fr_cascade_output.npz')
     np.savez(inp, dff=dff.astype(np.float32), fs=np.float32(fs_in))
     subprocess.run(
-        [_conda(), 'run', '-n', 'cascade', 'python',
+        [_conda(), 'run', '-n', CASCADE_ENV, 'python',
          os.path.join(_HERE, 'run_cascade_subprocess.py'),
          '--mode', 'inference', '--input', inp, '--output', outp,
          '--model', model, '--device', device],

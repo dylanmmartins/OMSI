@@ -46,7 +46,7 @@ BETA = 0.5
 
 COND = {'fs': 30.0, 'tau': 1.2, 'snr': 6.0}
 
-MAX_RATE = 0.6
+MAX_RATE = 0.5
 COND_COLOR = '#C0182B'
 
 N_INIT_CELLS = 5
@@ -71,7 +71,7 @@ INIT_STYLES = {
 JITTER_FRAMES = 2.0
 AUTO_B = 75
 SWEEP_CHECKPOINTS = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
-RESULT_VERSION = 4
+RESULT_VERSION = 5  # 5: MAX_RATE enforced in simulation
 
 def _score(ref_sp, pred_sp, fs):
     ref_sp, pred_sp = np.asarray(ref_sp), np.asarray(pred_sp)
@@ -253,7 +253,7 @@ def _run_cell(task):
         result['cell_time'])
 
 
-def run_test(data_dir=_DEFAULT_DATA_DIR, n_cells=10, n_init_cells=N_INIT_CELLS,
+def run_test(data_dir=_DEFAULT_DATA_DIR, n_cells=50, n_init_cells=N_INIT_CELLS,
              duration=120.0, n_sweeps=10000, workers=None, seed=0, overwrite=False):
 
     from simulation_helpers import generate_synthetic_data
@@ -266,7 +266,7 @@ def run_test(data_dir=_DEFAULT_DATA_DIR, n_cells=10, n_init_cells=N_INIT_CELLS,
     np.random.seed(seed)
     dff, true_spikes, _, _, _, _ = generate_synthetic_data(
         n_cells=n_cells, fs=COND['fs'], duration=duration, tau=COND['tau'], snr=COND['snr'],
-        bursty_frac=0.0, max_rate=MAX_RATE)
+        max_rate=MAX_RATE)
     # Same params as the benchmarks.py OMSI runs.
     params = {'f': COND['fs'], 'p': 2}
 

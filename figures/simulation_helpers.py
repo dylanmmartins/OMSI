@@ -79,7 +79,8 @@ def generate_synthetic_data(
         drift_sd=0.0,
         drift_timescale=60.0,
         measured_snr=None,
-        return_params=False
+        return_params=False,
+        max_rate=None,
     ):
     n_frames = int(fs * duration)
     t = np.arange(n_frames) / fs
@@ -116,6 +117,9 @@ def generate_synthetic_data(
 
         firing_rates = np.random.lognormal(mean=np.log(0.2), sigma=1.0, size=n_cells)
         firing_rates = np.clip(firing_rates, 0.01, 4.0)
+
+    if max_rate is not None:
+        firing_rates = np.minimum(firing_rates, float(max_rate))
 
     p_spike = firing_rates[:, None] / fs_high
     spikes_high = (np.random.rand(n_cells, n_high) < p_spike).astype(float)

@@ -49,7 +49,8 @@ USE_STRICT_ACCURACY = False
 CAIMAN_FIX_MODEL   = 'CaImAn fixed'
 CAIMAN_FIX_LABEL   = 'CaImAn MCMC (corrected)'
 CAIMAN_FIX_KW      = {'fix_rise_bug': True, 'init_thr': 0.70}
-CAIMAN_FIX_WORKERS = 8
+CAIMAN_FIX_WORKERS = 0
+INCLUDE_CAIMAN_FIX = False
 
 COLORS = {
     'OMSI':        '#4C72B0',
@@ -219,6 +220,14 @@ def _tbl_len(tbl):
 def _tbl_filter(tbl, col, val):
     mask = tbl[col] == val
     return {k: v[mask] for k, v in tbl.items()}
+
+
+def _drop_caiman_fix(tbl):
+    # Plot/print only; never used when saving, so saved fix rows are kept.
+    if INCLUDE_CAIMAN_FIX or not tbl or 'Model' not in tbl:
+        return tbl
+    keep = np.asarray(tbl['Model']) != CAIMAN_FIX_MODEL
+    return {k: v[keep] for k, v in tbl.items()}
 
 
 def _tbl_sort(tbl, col):
@@ -1296,7 +1305,7 @@ def print_summary(data_dir=_DEFAULT_DATA_DIR):
 
 def run_test(data_dir=_DEFAULT_DATA_DIR, run_omsi=True, run_matlab=True,
              run_oasis=True, run_cascade=True, repeats=1, matlab_repeats=1,
-             populations=1, run_matlab_fix=True, matlab_workers=CAIMAN_FIX_WORKERS):
+             populations=1, run_matlab_fix=False, matlab_workers=CAIMAN_FIX_WORKERS):
     os.makedirs(data_dir, exist_ok=True)
 
     ext = None
@@ -1688,7 +1697,7 @@ def _load_benchmark_tables(data_dir):
         except Exception as _exc:
             print('Warning: could not load alt CASCADE duration data: {}'.format(_exc))
 
-    return combined, dur_cascade_tbl
+    return _drop_caiman_fix(combined), _drop_caiman_fix(dur_cascade_tbl)
 
 
 def _load_noise_cells(data_dir):
@@ -1700,7 +1709,7 @@ def _load_noise_cells(data_dir):
             print('Loaded {} cell-level noise rows.'.format(_tbl_len(_noise_cells)))
         except Exception as _exc:
             print('Warning: could not load noise cells file: {}'.format(_exc))
-    return _noise_cells
+    return _drop_caiman_fix(_noise_cells)
 
 
 def plot_figure(data_dir=_DEFAULT_DATA_DIR):
@@ -1719,6 +1728,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
         fr_ext_tbl = _records_to_tbl(fr_ext_records)
         fr_tbl = _tbl_concat([fr_tbl, fr_ext_tbl])
         print('Injected {} CaImAn MCMC firing-rate records from external files.'.format(len(fr_ext_records)))
+    fr_tbl = _drop_caiman_fix(fr_tbl)
 
     f1_col   = 'F1'        if USE_STRICT_ACCURACY else 'F1_window'
     prec_col = 'Precision' if USE_STRICT_ACCURACY else 'Precision_window'
@@ -1734,6 +1744,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
         plt.Line2D([0], [0], color=COLORS[m], linestyle='-',
                    label=_legend_labels[m])
         for m in ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU', 'CASCADE_CPU']
+        if INCLUDE_CAIMAN_FIX or m != CAIMAN_FIX_MODEL
     ]
 
     _legend_labels1 = {
@@ -1744,6 +1755,7 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
         plt.Line2D([0], [0], color=COLORS[m], linestyle='-',
                    label=_legend_labels1[m])
         for m in ['OMSI', 'CaImAn MCMC', CAIMAN_FIX_MODEL, 'OASIS', 'CASCADE_GPU']
+        if INCLUDE_CAIMAN_FIX or m != CAIMAN_FIX_MODEL
     ]
 
 
@@ -2404,11 +2416,12 @@ if __name__ == '__main__':
     parser.add_argument('--no-matlab',  action='store_true', help='Skip MATLAB')
     parser.add_argument('--no-oasis',   action='store_true', help='Skip OASIS')
     parser.add_argument('--no-cascade', action='store_true', help='Skip CASCADE')
-    parser.add_argument('--no-matlab-fix', action='store_true',
-                        help='Skip the corrected CaImAn MCMC')
+    parser.add_argument('--caiman-fix', action='store_true',
+                        help='Include the corrected CaImAn MCMC: run it in the test modes and '
+                             'show its saved rows in plot/print (off by default)')
     parser.add_argument('--omsi-only', action='store_true',
                         help='Run only OMSI and merge its rows into the existing results '
-                             '(same as --no-matlab --no-matlab-fix --no-oasis --no-cascade)')
+                             '(same as --no-matlab --no-oasis --no-cascade)')
     parser.add_argument('--matlab-workers', type=int, default=CAIMAN_FIX_WORKERS,
                         help='MATLAB parfor workers for the corrected CaImAn MCMC '
                              '(default {})'.format(CAIMAN_FIX_WORKERS))
@@ -2427,7 +2440,10 @@ if __name__ == '__main__':
         if args.no_omsi:
             parser.error('--omsi-only and --no-omsi cannot be used together')
         # _save_records/_save_traces merge by model, so other methods' results stay put
-        args.no_matlab = args.no_matlab_fix = args.no_oasis = args.no_cascade = True
+        if args.caiman_fix:
+            parser.error('--omsi-only and --caiman-fix cannot be used together')
+        args.no_matlab = args.no_oasis = args.no_cascade = True
+    INCLUDE_CAIMAN_FIX = args.caiman_fix
     matlab_repeats = (min(args.repeats, 3) if args.matlab_repeats is None
                       else args.matlab_repeats)
 
@@ -2442,7 +2458,7 @@ if __name__ == '__main__':
                 repeats        = args.repeats,
                 matlab_repeats = matlab_repeats,
                 populations    = args.populations,
-                run_matlab_fix = not args.no_matlab_fix,
+                run_matlab_fix = args.caiman_fix,
                 matlab_workers = args.matlab_workers,
             )
         elif args.mode == 'caiman-fix':
@@ -2466,7 +2482,7 @@ if __name__ == '__main__':
                              run_cascade = not args.no_cascade,
                              repeats        = args.repeats,
                              matlab_repeats = matlab_repeats,
-                             run_matlab_fix = not args.no_matlab_fix,
+                             run_matlab_fix = args.caiman_fix,
                              matlab_workers = args.matlab_workers)
             print('=== Sweeps benchmark ===')
             benchmark_sweeps(args.data_dir, **timing_kw)
@@ -2483,7 +2499,7 @@ if __name__ == '__main__':
                 run_cascade = not args.no_cascade,
                 cells_only  = True,
                 populations = args.populations,
-                run_matlab_fix = not args.no_matlab_fix,
+                run_matlab_fix = args.caiman_fix,
                 matlab_workers = args.matlab_workers,
             )
         elif args.mode == 'cascade-samplerate':
@@ -2501,7 +2517,7 @@ if __name__ == '__main__':
                 run_cascade = not args.no_cascade,
                 experiments = ('fs',),
                 populations = args.populations,
-                run_matlab_fix = not args.no_matlab_fix,
+                run_matlab_fix = args.caiman_fix,
                 matlab_workers = args.matlab_workers,
             )
         elif args.mode == 'tau-noise':
@@ -2511,7 +2527,7 @@ if __name__ == '__main__':
                           run_mine    = not args.no_omsi,
                           run_cascade = not args.no_cascade,
                           populations = args.populations,
-                          run_matlab_fix = not args.no_matlab_fix,
+                          run_matlab_fix = args.caiman_fix,
                           matlab_workers = args.matlab_workers)
             print('=== Tau sensitivity ===')
             benchmark_params(args.data_dir, experiments=('tau',), **acc_kw)
