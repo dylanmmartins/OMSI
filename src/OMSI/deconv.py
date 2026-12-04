@@ -142,8 +142,7 @@ def spikes_from_samples(ss, n_frames, fs, lag_s=0.0, spike_method='map'):
     return prob_trace, spikes_sec
 
 
-# max_calls=1: fresh worker per cell, no memory buildup
-@ray.remote(max_calls=1)
+@ray.remote(max_calls=1, max_retries=2, retry_exceptions=[OSError])
 def _process_cell(Y_cell, cell_idx, params, true_spikes_cell, fs, n_frames, lag_s=0.0):
     """one cell: sample, mean calcium, call spikes, score if ground truth given"""
 
