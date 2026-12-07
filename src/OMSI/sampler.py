@@ -700,7 +700,7 @@ def cont_ca_sampler(Y, params=None):
         tau[0] = np.inf
 
     if np.sum(isanY) > 1:
-        sn_mad = float(np.median(np.abs(np.diff(Y[isanY]))) / 0.6745)
+        sn_mad = float(np.median(np.abs(np.diff(Y[isanY]))) / (0.6745 * np.sqrt(2.0)))
     else:
         sn_mad = 1e-4
 
