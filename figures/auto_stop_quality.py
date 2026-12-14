@@ -31,6 +31,8 @@ from OMSI.sampler import cont_ca_sampler
 from OMSI.get_init_sample import get_init_sample
 from OMSI.deconv import spikes_from_samples
 from OMSI._win_perf import no_power_throttling
+from stats_helpers import (signed_rank, print_test_header, print_test_row,
+                           print_test_footer)
 
 _DEFAULT_DATA_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), 'data', 'auto_stop_quality')
@@ -71,11 +73,11 @@ INIT_STYLES = {
 JITTER_FRAMES = 2.0
 AUTO_B = 75
 SWEEP_CHECKPOINTS = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000]
-RESULT_VERSION = 5  # 5: MAX_RATE enforced in simulation
+RESULT_VERSION = 6
 
 def _score(ref_sp, pred_sp, fs):
     ref_sp, pred_sp = np.asarray(ref_sp), np.asarray(pred_sp)
-    p, r, _ = helpers.compute_accuracy_window([ref_sp], [pred_sp])
+    p, r, _ = helpers.compute_accuracy_strict([ref_sp], [pred_sp])
     p, r = float(p[0]), float(r[0])
     b2 = BETA ** 2
     denom = b2 * p + r
@@ -216,6 +218,8 @@ def _run_chain(y, params, seed, true_sp, n_sweeps, init=None):
         'ns_mean_long': float(ns[N // 2:].mean()),
         'fbeta_auto': fb_auto, 'fbeta_long': fb_long,
         'cosmic_auto': cos_auto, 'cosmic_long': cos_long,
+        'spikes_auto': np.asarray(sp_auto, dtype=float),
+        'spikes_long': np.asarray(sp_long, dtype=float),
     }
 
 
@@ -229,6 +233,7 @@ def _run_cell(task):
 
     result = {
         'cell_idx': task['cell_idx'], 'fs': float(params['f']), 'n_frames': len(y),
+        'true_spikes': true_sp,
         'n_true': len(true_sp), 'n_sweeps': task['n_sweeps'], 'skipped': False,
         'version': RESULT_VERSION,
     }
@@ -314,6 +319,11 @@ def _load_results(data_dir):
 
     paths = sorted(glob.glob(os.path.join(data_dir, 'cells', 'cell_*.npy')))
     res = [np.load(p, allow_pickle=True).item() for p in paths]
+    n_old = sum(r.get('version') != RESULT_VERSION for r in res)
+    if n_old:
+        print('Ignoring {} of {} cells saved by an older version (window scoring); '
+              'rerun --mode test.'.format(n_old, len(res)))
+        res = [r for r in res if r.get('version') == RESULT_VERSION]
     n_skip = sum(r['skipped'] for r in res)
     if n_skip:
         print('{} of {} cells skipped by SNR gate.'.format(n_skip, len(res)))
@@ -423,6 +433,14 @@ def print_stats(data_dir=_DEFAULT_DATA_DIR):
               'range {:+.3f} to {:+.3f}.'.format(name, np.median(va), np.median(vl),
                                                  np.median(vl - va), (vl - va).min(),
                                                  (vl - va).max()))
+
+    print()
+    print_test_header('Long vs auto-stop (paired cells)')
+    for key, name in [('fbeta', 'F-beta'), ('cosmic', 'CosMIC')]:
+        va = np.array([r['chains']['nnls'][key + '_auto'] for r in results])
+        vl = np.array([r['chains']['nnls'][key + '_long'] for r in results])
+        print_test_row(name, 'long', 'auto-stop', signed_rank(vl, va))
+    print_test_footer()
 
     multi = [r for r in results if len(r['chains']) > 1]
     if multi:

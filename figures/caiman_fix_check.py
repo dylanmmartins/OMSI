@@ -7,12 +7,15 @@ DMM, December 2026
 
 import argparse
 import os
+import time
 
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib as mpl
 
 import OMSI
+from OMSI.helpers import compute_accuracy_window, compute_cosmic
+import intro
 from run_pnev_MCMC import run_matlab_pnevMCMC
 from stats_helpers import (signed_rank, adjust, print_test_header, print_test_row,
                            print_test_footer)
@@ -31,7 +34,7 @@ mpl.rcParams['font.size'] = 7
 
 BETA      = 0.5
 N_SWEEPS  = 500
-N_WORKERS = 8
+N_WORKERS = 0
 SEED_BASE = 1
 
 ARMS = {
@@ -56,8 +59,9 @@ def _fbeta(precision, recall):
     return f
 
 
-def run_test(source=_DEFAULT_SOURCE, data_dir=_DEFAULT_DATA_DIR, arms=('released', 'fixed'),
+def run_test(source=_DEFAULT_SOURCE, data_dir=_DEFAULT_DATA_DIR, arms=('fixed',),
              n_workers=N_WORKERS):
+
     os.makedirs(data_dir, exist_ok=True)
     src = np.load(source, allow_pickle=True)
     noisy = np.asarray(src['noisy_traces'], dtype=np.float64)
@@ -73,10 +77,12 @@ def run_test(source=_DEFAULT_SOURCE, data_dir=_DEFAULT_DATA_DIR, arms=('released
     for arm in arms:
         print('\nRunning CaImAn, {} ({} sweeps, {} parfor workers, kwargs={})...'.format(
             arm, N_SWEEPS, n_workers, ARMS[arm]))
+        t0 = time.time()
         spikes, _, _, _, timing = run_matlab_pnevMCMC(
             noisy, fs=fs, tau=tau, n_sweeps=N_SWEEPS, true_spikes=true_spikes,
             work_dir=os.path.join(data_dir, 'work_{}'.format(arm)),
             seeds=seeds, n_workers=n_workers, return_timing=True, **ARMS[arm])
+        wall_time = time.time() - t0
         if all(len(s) == 0 for s in spikes):
             raise RuntimeError('CaImAn returned no spikes for any cell ({}); see the '
                                'MATLAB output above.'.format(arm))
@@ -88,6 +94,7 @@ def run_test(source=_DEFAULT_SOURCE, data_dir=_DEFAULT_DATA_DIR, arms=('released
                  true_spikes=np.array(true_spikes, dtype=object),
                  sim_snr=sim_snr, f=fs, tau=tau, n_sweeps=N_SWEEPS, seeds=seeds,
                  n_workers=timing['n_workers'], loop_time=timing['loop_time'],
+                 wall_time=wall_time,
                  cell_times=timing['cell_times'],
                  precision=prec, recall=rec, F1=f1)
         print('  loop {:.1f}s, median F_beta {:.3f}. Saved {}.'.format(
@@ -129,7 +136,66 @@ def _tests(m_rel, m_fix, t_rel, t_fix):
     return tests
 
 
-def plot_figure(data_dir=_DEFAULT_DATA_DIR):
+def _fig1_scores(fixed, fig1_dir):
+    paths = {k: os.path.join(fig1_dir, intro._NPZ_NAMES[k])
+             for k in ('OMSI', 'MATLAB', 'OASIS', 'CASCADE_GPU')}
+    for name, path in paths.items():
+        if not os.path.exists(path):
+            raise FileNotFoundError('{} results not found at {} -- run intro.py --mode test '
+                                    'first.'.format(name, path))
+    loaded = {k: np.load(p, allow_pickle=True) for k, p in paths.items()}
+    true_spikes = list(loaded['OMSI']['true_spikes'])
+    fs = float(loaded['OMSI']['f'])
+    if len(true_spikes) != len(fixed['true_spikes']) or float(fixed['f']) != fs:
+        print('Warning: the fixed CaImAn run and the Fig 1 results are on different data.')
+
+    strict = intro.USE_STRICT_ACCURACY
+    rows = []
+    for key, prefix, label, time_key in [('OMSI', 'optim', 'OMSI', 'optim_time'),
+                                         ('MATLAB', 'tradmat', 'CaImAn', 'tradmat_time'),
+                                         (None, None, 'CaImAn\n(rise-time fix)', None),
+                                         ('OASIS', 'oasis', 'OASIS', 'oasis_time'),
+                                         ('CASCADE_GPU', 'cascade', 'CASCADE', 'cascade_time')]:
+        if key is None:
+            spikes = list(fixed['spikes'])
+            if strict:
+                prec, rec = fixed['precision'], fixed['recall']
+            else:
+                prec, rec, _ = compute_accuracy_window(true_spikes, spikes)
+            t = float(fixed['wall_time']) if 'wall_time' in fixed.files \
+                else float(fixed['loop_time'])
+            n_w = int(fixed['n_workers'])
+            if n_w > 1:
+                label += '\n({} workers)'.format(n_w)
+            color = COLORS['fixed']
+        else:
+            res = loaded[key] if strict else intro._with_window_metrics(
+                loaded[key], prefix, true_spikes)
+            sfx = '' if strict else '_window'
+            prec, rec = res['{}_precision{}'.format(prefix, sfx)], \
+                res['{}_recall{}'.format(prefix, sfx)]
+            spikes = list(res['{}_spikes'.format(prefix)])
+            t = float(res[time_key])
+            color = intro.COLORS[key]
+        rows.append({'label': label, 'color': color,
+                     'fbeta': intro._fbeta(np.asarray(prec, float), np.asarray(rec, float)),
+                     'cosmic': np.asarray(compute_cosmic(true_spikes, spikes, fs), float),
+                     'time': t})
+    return rows
+
+
+def _violin(ax, arrays, colors):
+    arrays = [a[np.isfinite(a)] for a in arrays]
+    parts = ax.violinplot(arrays, positions=range(len(arrays)), showmedians=True, widths=0.65)
+    for body, c in zip(parts['bodies'], colors):
+        body.set_facecolor(c)
+        body.set_alpha(0.75)
+    for partname in ('cbars', 'cmins', 'cmaxes', 'cmedians'):
+        parts[partname].set_color('k')
+        parts[partname].set_linewidth(0.8)
+
+
+def plot_figure(data_dir=_DEFAULT_DATA_DIR, fig1_dir=os.path.dirname(_DEFAULT_SOURCE)):
     res = _load(data_dir)
     m_rel, m_fix = _metrics(res['released']), _metrics(res['fixed'])
     snr = np.asarray(res['released']['sim_snr'], dtype=float)
@@ -138,7 +204,9 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     fb = r'$F_\beta$'
     tests = _tests(m_rel, m_fix, t_rel, t_fix)
 
-    fig, axs = plt.subplots(1, 3, figsize=(7.0, 2.3), gridspec_kw={'wspace': 0.55})
+    fig, axs2 = plt.subplots(2, 3, figsize=(7.0, 5.2),
+                             gridspec_kw={'wspace': 0.55, 'hspace': 0.55})
+    axs = axs2[0]
 
     ax = axs[0]
     finite = np.isfinite(snr) & (snr > 0)
@@ -204,6 +272,31 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
     ratio = np.median(t_fix[ok] / t_rel[ok])
     st_t = tests['time']
 
+    rows = _fig1_scores(res['fixed'], fig1_dir)
+    pos = np.arange(len(rows))
+    labels = [r['label'] for r in rows]
+    colors = [r['color'] for r in rows]
+    for ax, key, ylabel in [(axs2[1, 0], 'fbeta', r'$F_\beta$ score'),
+                            (axs2[1, 1], 'cosmic', 'CosMIC score')]:
+        _violin(ax, [r[key] for r in rows], colors)
+        ax.set_ylabel(ylabel)
+        ax.set_ylim(0, 1.1)
+    ax = axs2[1, 2]
+    ax.bar(pos, [r['time'] / 60.0 for r in rows], color=colors, width=0.65)
+    ax.set_yscale('log')
+    ax.set_ylabel('Total time (min)')
+    for ax in axs2[1]:
+        ax.set_xticks(pos)
+        ax.set_xticklabels(labels, fontsize=6, rotation=90)
+        ax.set_xlim(-0.6, len(rows) - 0.4)
+
+    print('\n{:<28} {:>10} {:>10} {:>12}'.format('Method (Fig 1 data)', 'F_beta', 'CosMIC',
+                                                 'Total (min)'))
+    for r in rows:
+        print('{:<28} {:>10.3f} {:>10.3f} {:>12.2f}'.format(
+            r['label'].replace('\n', ' '), np.nanmedian(r['fbeta']),
+            np.nanmedian(r['cosmic']), r['time'] / 60.0))
+
     for ext in ('png', 'svg'):
         out = os.path.join(data_dir, 'caiman_fix_check.{}'.format(ext))
         fig.savefig(out, bbox_inches='tight', dpi=300)
@@ -249,17 +342,18 @@ if __name__ == '__main__':
     parser.add_argument('--data-dir', default=_DEFAULT_DATA_DIR)
     parser.add_argument('--source', default=_DEFAULT_SOURCE,
                         help='intro.py results file holding the simulated population')
-    parser.add_argument('--arm', choices=['both', 'released', 'fixed'], default='both',
-                        help='Run one version only (e.g. to redo it after a crash)')
+    parser.add_argument('--fig1-dir', default=None,
+                        help='Folder with intro.py\'s Fig 1 results (default: the folder '
+                             'holding --source)')
     parser.add_argument('--workers', type=int, default=N_WORKERS)
     args = parser.parse_args()
 
     if args.mode == 'test':
-        arms = ('released', 'fixed') if args.arm == 'both' else (args.arm,)
         with no_power_throttling(verbose=True):
-            run_test(source=args.source, data_dir=args.data_dir, arms=arms,
+            run_test(source=args.source, data_dir=args.data_dir, arms=('fixed',),
                      n_workers=args.workers)
     elif args.mode == 'plot':
-        plot_figure(data_dir=args.data_dir)
+        plot_figure(data_dir=args.data_dir,
+                    fig1_dir=args.fig1_dir or os.path.dirname(os.path.abspath(args.source)))
     else:
         print_stats(data_dir=args.data_dir)

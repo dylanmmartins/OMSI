@@ -68,6 +68,8 @@ _MAD_ALPHA = 0.2
 _MATLAB_REPEAT_MAX_CELLS    = 1000
 _MATLAB_REPEAT_MAX_DURATION = 3600
 
+DURATION_EXTRAPOLATE_TO = 7200.0
+
 
 def _oasis_spikes_from_s(s, sigma, fs, height=1.0):
     thresh = height * sigma
@@ -1533,6 +1535,33 @@ def _plot_median_band(ax, x, med, mad, color):
                         edgecolor='none', linewidth=0)
 
 
+def _extrapolate_time(x, t, x_new):
+    x, t = np.asarray(x, dtype=float), np.asarray(t, dtype=float)
+    ok = np.isfinite(x) & np.isfinite(t) & (t > 0)
+    x, t = x[ok], t[ok]
+    if len(x) >= 3:
+        coef = np.polyfit(x, t, 2)
+        if coef[0] > 0:
+            return float(np.polyval(coef, x_new))
+    if len(x) >= 2:
+        k = np.log(t[-1] / t[-2]) / np.log(x[-1] / x[-2])
+        return float(t[-1] * (x_new / x[-1]) ** k)
+    return np.nan
+
+
+def _plot_extrapolated_point(ax, x, med, x_new, color, label):
+    x, med = np.asarray(x, dtype=float), np.asarray(med, dtype=float)
+    if len(x) == 0 or np.nanmax(x) >= x_new:
+        return
+    t_new = _extrapolate_time(x, med, x_new)
+    if not np.isfinite(t_new):
+        return
+    ax.plot([x[-1], x_new], [med[-1], t_new], '-', color=color)
+    ax.plot(x_new, t_new, 'o', color=color,  ms=3)
+    print('{}: no measured time at {:g} min; extrapolated {:.0f} min ({:.1f} h) from '
+          'the {} measured durations.'.format(label, x_new, t_new, t_new / 60, len(x)))
+
+
 def _time_by_x(subset, xcol, x_scale=1.0):
     x = subset[xcol].astype(float)
     t = subset['Time'].astype(float) / 60.0
@@ -1816,8 +1845,13 @@ def plot_figure(data_dir=_DEFAULT_DATA_DIR):
             continue
         subset = _tbl_sort(_tbl_filter(m_rows, 'Experiment', 'Duration_Scaling'), 'Duration')
         if _tbl_len(subset) > 0:
-            _plot_median_band(axA['duration'], *_time_by_x(subset, 'Duration', 60.0),
+            dur_x, dur_med, dur_mad = _time_by_x(subset, 'Duration', 60.0)
+            _plot_median_band(axA['duration'], dur_x, dur_med, dur_mad,
                               COLORS.get(model, 'k'))
+            if model in ('CaImAn MCMC', CAIMAN_FIX_MODEL):
+                _plot_extrapolated_point(axA['duration'], dur_x, dur_med,
+                                         DURATION_EXTRAPOLATE_TO / 60.0,
+                                         COLORS.get(model, 'k'), model)
             r2l, r2p, c = _fit_scaling(subset['Duration'], subset['Time'])
             scaling_stats.append({'Experiment': 'Duration_Scaling', 'Model': model,
                                    'Variable': 'Duration', 'Lin_R2': r2l,
